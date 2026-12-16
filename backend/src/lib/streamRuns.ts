@@ -1,3 +1,4 @@
+import { startSseHeartbeat } from "./sseHeartbeat";
 import type { Response } from "express";
 import { streamRunDeadlines } from "./runtimeConfig";
 
@@ -382,6 +383,10 @@ export function attachStreamRunSse(
     res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders();
 
+    // Cloudflare (and other proxies) drop a stream after ~100s with no bytes,
+    // e.g. while the model reads a very large prompt. Keep the socket warm.
+    const stopHeartbeat = startSseHeartbeat(res);
+
     let ended = false;
     const detach = run.subscribe(from, {
         write: (chunk) => {
@@ -391,11 +396,13 @@ export function attachStreamRunSse(
         end: () => {
             if (ended) return;
             ended = true;
+            stopHeartbeat();
             res.end();
         },
     });
     res.on("close", () => {
         ended = true;
+        stopHeartbeat();
         detach();
     });
 
