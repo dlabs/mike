@@ -270,6 +270,7 @@ services:
       # prompts on slower models are not cut off. Idle must exceed first-chunk.
       - STREAM_FIRST_CHUNK_TIMEOUT_MS=${STREAM_FIRST_CHUNK_TIMEOUT_MS:-300000}
       - STREAM_IDLE_TIMEOUT_MS=${STREAM_IDLE_TIMEOUT_MS:-360000}
+      - STREAM_CHUNK_TIMEOUT_MS=${STREAM_CHUNK_TIMEOUT_MS:-300000}
       # Model providers (all optional - users can also add keys in Settings)
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
