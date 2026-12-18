@@ -14,7 +14,7 @@
  * included.
  */
 import { streamWordChat, streamWordChatTurn, readSSE } from "./mikeApi";
-import { MikeApiError, parseApiErrorBody } from "./client";
+import { responseError } from "./client";
 import {
   WordChatTerminalError,
   terminalErrorFromFrame,
@@ -104,23 +104,12 @@ async function consumeTurnStream(
   res: Response,
   params: WordTurnHandlers & { signal?: AbortSignal },
   onText: (text: string) => void,
+  request: { path: string; method: "GET" | "POST" },
 ): Promise<void> {
   if (!res.ok) {
-    // The chat endpoint answers with the same error envelope as the rest of
-    // the API, so it is parsed the same way: status/code/request id for
-    // classification, and never the raw body on screen.
-    const body = await res.text().catch(() => "");
-    const parsed = parseApiErrorBody({
-      status: res.status,
-      body,
-      requestId: res.headers.get("x-request-id"),
-    });
-    throw new MikeApiError({
-      status: res.status,
-      code: parsed.code,
-      requestId: parsed.requestId,
-      message: parsed.message,
-    });
+    // Share ownership and correlation with ordinary API failures. The
+    // reporter marks the error so the chat hook and notifier cannot repeat it.
+    throw await responseError(res, request.path, request.method, "word_chat.turn");
   }
   let streamError: WordChatTerminalError | null = null;
   const result = await readSSE(
@@ -230,7 +219,10 @@ export async function resumeAssistant(
     from: params.from ?? 1,
     signal: params.signal,
   });
-  await consumeTurnStream(res, params, onText);
+  await consumeTurnStream(res, params, onText, {
+    path: `/word-chat/${encodeURIComponent(params.chatId)}/turn/${encodeURIComponent(params.turnId)}/stream`,
+    method: "GET",
+  });
 }
 
 export async function streamAssistant(
@@ -239,9 +231,9 @@ export async function streamAssistant(
       role: string;
       content: string;
       files?: { filename: string; document_id?: string }[];
-      // Workflow runs travel as a reference — the backend resolves the body
-      // server-side (inside the <workflow-instructions> fence), same as the web.
-      workflow?: { id: string; title: string };
+      // Skill runs travel as a reference — the backend resolves the body
+      // server-side (inside the <skill-instructions> fence), same as the web.
+      skill?: { id: string; title: string };
       // A playbook travels the same way; the engine tells the model to run it.
       playbook?: { id: string; title: string };
     }[];
@@ -252,6 +244,8 @@ export async function streamAssistant(
     wordDocumentId: string;
     documentName: string;
     wordChatStorage: "cloud" | "local";
+    /** "personal" or an organization id; an organization is sent as org_id. */
+    workspace?: string;
     editApplyMode?: "direct" | "approval";
     signal?: AbortSignal;
   },
@@ -266,11 +260,12 @@ export async function streamAssistant(
     document_id: params.wordDocumentId,
     document_name: params.documentName,
     storage: params.wordChatStorage,
+    workspace: params.workspace,
     edit_apply_mode: params.editApplyMode ?? "approval",
     // Capability is advertised by the code that can actually honour it, so
     // the flag can never drift from the implementation.
     client_tools: !!params.onClientToolCall,
     signal: params.signal,
   });
-  await consumeTurnStream(res, params, onText);
+  await consumeTurnStream(res, params, onText, { path: "/word-chat", method: "POST" });
 }

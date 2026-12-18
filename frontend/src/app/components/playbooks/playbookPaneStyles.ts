@@ -1,3 +1,11 @@
+import { EDITOR_SURFACE_CLASS } from "@/app/components/ui/liquid-surface";
+
+/**
+ * A playbook pane's surface: a flat glass card. `playbook-pane` marks it for
+ * globals.css, which joins two side by side into one card.
+ */
+export const PLAYBOOK_PANE_SURFACE_CLASS = `playbook-pane ${EDITOR_SURFACE_CLASS}`;
+
 /** Overview defines the shared pane spacing for every playbook tab. */
 export const PLAYBOOK_PANE_INSET_CLASS = "px-4 md:px-5";
 
@@ -14,8 +22,6 @@ export const PLAYBOOK_PANE_BODY_CLASS =
 // The right inset is smaller so header icon buttons sit near the edge.
 export const PLAYBOOK_SIDE_HEADER_CLASS =
   `pl-4 pr-2 md:pl-5 md:pr-3 ${PLAYBOOK_PANE_HEADER_RHYTHM_CLASS}`;
-
-export const PLAYBOOK_SIDE_BODY_CLASS = "px-4 pb-4 pt-2 md:px-5";
 
 // Rows already have px-2 and py-1.5, so their text lands on the header's
 // inset and 8px below it, like the side body.

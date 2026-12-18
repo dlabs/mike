@@ -33,12 +33,8 @@ import {
   type PlaybookRun,
 } from "@/app/lib/mikeApi";
 import { showToast } from "@/app/components/ui/toast";
-import {
-  clearToasts,
-  getSnapshot as getToastSnapshot,
-} from "@/shared/lib/toastStore";
+import { clearToasts, getSnapshot as getToastSnapshot, SETTINGS_MODELS } from "@mike/client";
 import { PlaybooksWorkspaceLayout as PlaybooksPage } from "./PlaybooksWorkspace";
-import { SETTINGS_MODELS } from "@/shared/lib/modelCatalog";
 
 const TEST_MODEL = SETTINGS_MODELS[0].id;
 
@@ -324,7 +320,7 @@ function dropReviewFiles(files: File | File[]) {
 
 /** Opens the new-run form from the header's Use menu. */
 async function openNewRun() {
-  await userEvent.click(screen.getByRole("button", { name: "Use" }));
+  await userEvent.click(screen.getByRole("button", { name: "Run" }));
   await userEvent.click(
     await screen.findByRole("menuitem", { name: "Run playbook" }),
   );
@@ -551,9 +547,15 @@ describe("playbooks page", () => {
         .getAllByRole("button")
         .map((button) => button.textContent),
     ).toEqual(["Rules", "References", "Runs"]);
-    const useButton = screen.getByRole("button", { name: "Use" });
-    expect(useButton).toBeVisible();
-    expect(toolbar).not.toContainElement(useButton);
+    const runButton = screen.getByRole("button", { name: "Run" });
+    expect(runButton).toBeVisible();
+    expect(toolbar).not.toContainElement(runButton);
+    // Labelled from md up; below, a 28px circle with only its icon.
+    expect(runButton).toHaveClass("h-7", "w-7", "rounded-full", "md:w-auto");
+    expect(within(runButton).getByText("Run")).toHaveClass(
+      "sr-only",
+      "md:not-sr-only",
+    );
 
     await userEvent.click(
       screen.getByRole("button", { name: "Liability cap" }),
@@ -629,16 +631,29 @@ describe("playbooks page", () => {
     ).toBeInTheDocument();
   });
 
-  it("adds, selects, and autosaves an ungrouped rule from the toolbar", async () => {
+  it("adds, selects, and autosaves an ungrouped rule from the rule list", async () => {
     render(<PlaybooksPage />);
     await userEvent.click(
       await screen.findByRole("link", { name: "Playbook A" }),
     );
+    // The list's + is the one way in: not the toolbar, nor the list's menu.
     const toolbar = screen.getByRole("navigation", {
       name: "Playbook toolbar",
     });
+    expect(
+      within(toolbar).queryByRole("button", { name: "New rule" }),
+    ).toBeNull();
+    const list = screen.getByRole("region", { name: "Topics and rules" });
     await userEvent.click(
-      within(toolbar).getByRole("button", { name: "New rule" }),
+      within(list).getByRole("button", { name: "Rules actions" }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: "Add topic" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Add rule" })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(
+      within(list).getByRole("button", { name: "Add rule" }),
     );
     expect(screen.getByLabelText("Rule")).toHaveValue("New rule 2");
     expect(screen.getByRole("button", { name: "New rule 2" })).toHaveAttribute(
@@ -674,8 +689,8 @@ describe("playbooks page", () => {
     );
     await userEvent.click(
       within(
-        screen.getByRole("navigation", { name: "Playbook toolbar" }),
-      ).getByRole("button", { name: "New rule" }),
+        screen.getByRole("region", { name: "Topics and rules" }),
+      ).getByRole("button", { name: "Add rule" }),
     );
 
     expect(await screen.findByText("Couldn’t save")).toBeInTheDocument();
@@ -832,7 +847,7 @@ describe("playbooks page", () => {
     const toolbar = screen.getByRole("navigation", {
       name: "Playbook toolbar",
     });
-    // The button shows only on Runs, like New rule on Rules.
+    // The button shows only on Runs, like Upload on References.
     expect(
       within(toolbar).queryByRole("button", { name: "New run" }),
     ).toBeNull();
@@ -904,9 +919,9 @@ describe("playbooks page", () => {
       await screen.findByRole("link", { name: "Playbook A" }),
     );
     await userEvent.type(screen.getByLabelText("Concept to detect"), "!");
-    await userEvent.click(screen.getByRole("button", { name: "Use" }));
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
     await userEvent.click(
-      await screen.findByRole("menuitem", { name: "Use in assistant" }),
+      await screen.findByRole("menuitem", { name: "Run in assistant" }),
     );
     await waitFor(() => expect(updatePlaybook).toHaveBeenCalled());
     expect(navigation.push).not.toHaveBeenCalledWith(
@@ -1098,7 +1113,7 @@ describe("playbooks page", () => {
     );
 
     // Run a review against the playbook opened from the table.
-    await screen.findByRole("button", { name: "Use" });
+    await screen.findByRole("button", { name: "Run" });
     await openNewRun();
     dropReviewFiles(new File(["A contract."], "contract.txt", { type: "text/plain" }),
     );
@@ -1269,6 +1284,43 @@ describe("playbooks page", () => {
       "clean",
     ]);
     await waitFor(() => expect(rows()).toEqual(["Select busy.docx"]));
+  });
+
+  it("sends every run delete before the first one answers", async () => {
+    const run = (id: string) => ({
+      ...RUN,
+      id,
+      documentName: `${id}.docx`,
+      playbookName: "Playbook A",
+    });
+    vi.mocked(listAllPlaybookRuns).mockResolvedValue([run("first"), run("second"), run("third")]);
+    const pending: Array<() => void> = [];
+    vi.mocked(deletePlaybookRun).mockImplementation(
+      () => new Promise<void>((resolve) => pending.push(resolve)),
+    );
+    render(<PlaybooksPage />);
+    await screen.findByRole("link", { name: "Playbook A" });
+    await userEvent.click(screen.getByRole("button", { name: "Runs" }));
+    const table = await screen.findByRole("table", { name: "Playbook runs" });
+    await userEvent.click(within(table).getAllByRole("checkbox")[0]);
+    await userEvent.click(screen.getByRole("button", { name: "Actions" }));
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Delete 3 runs" }),
+    );
+    vi.mocked(listAllPlaybookRuns).mockResolvedValue([]);
+    await userEvent.click(
+      within(screen.getByRole("dialog", { name: "Delete runs?" })).getByRole(
+        "button",
+        { name: "Delete" },
+      ),
+    );
+
+    // Every request is out before the first one answers.
+    await waitFor(() => expect(deletePlaybookRun).toHaveBeenCalledTimes(3));
+    act(() => pending.forEach((resolve) => resolve()));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Delete runs?" })).toBeNull(),
+    );
   });
 
   it("retries only the runs left after a partly failed delete", async () => {
@@ -1742,7 +1794,9 @@ describe("playbooks page", () => {
       screen.getByRole("button", { name: "Liability cap" }),
     );
     expect(screen.getByLabelText("Rule")).toBeDisabled();
-    expect(screen.getByRole("button", { name: "New rule" })).toBeDisabled();
+    expect(within(
+        screen.getByRole("region", { name: "Topics and rules" }),
+      ).getByRole("button", { name: "Add rule" })).toBeDisabled();
 
     // Leaving and coming back does not reopen it for editing.
     await userEvent.click(screen.getByRole("button", { name: "Back" }));
@@ -1838,7 +1892,9 @@ describe("playbooks page", () => {
       expect(screen.getByLabelText("Concept to detect")).toBeEnabled(),
     );
     expect(screen.getByLabelText("Concept to detect")).toHaveValue("My edit");
-    expect(screen.getByRole("button", { name: "New rule" })).toBeEnabled();
+    expect(within(
+        screen.getByRole("region", { name: "Topics and rules" }),
+      ).getByRole("button", { name: "Add rule" })).toBeEnabled();
   });
 
   it("opens a playbook still being replaced read-only after a reload", async () => {
@@ -1853,7 +1909,9 @@ describe("playbooks page", () => {
       screen.getByRole("button", { name: "Liability cap" }),
     );
     expect(screen.getByLabelText("Rule")).toBeDisabled();
-    expect(screen.getByRole("button", { name: "New rule" })).toBeDisabled();
+    expect(within(
+        screen.getByRole("region", { name: "Topics and rules" }),
+      ).getByRole("button", { name: "Add rule" })).toBeDisabled();
     await userEvent.click(
       screen.getByRole("button", { name: "Playbook actions" }),
     );
@@ -2079,7 +2137,7 @@ describe("playbooks page", () => {
       within(views).getByRole("button", { name: "References" }),
     );
     expect(screen.queryByLabelText("Rule")).toBeNull();
-    expect(screen.queryByRole("button", { name: "New rule" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add rule" })).toBeNull();
     expect(
       within(
         screen.getByRole("region", { name: "Reference documents" }),
@@ -2142,8 +2200,10 @@ describe("playbooks page", () => {
       screen.getByRole("button", { name: "Liability cap" }),
     );
     expect(screen.getByLabelText("Rule")).toBeDisabled();
-    expect(screen.getByRole("button", { name: "New rule" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Use" })).toBeEnabled();
+    expect(within(
+        screen.getByRole("region", { name: "Topics and rules" }),
+      ).getByRole("button", { name: "Add rule" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Run" })).toBeEnabled();
     await userEvent.click(
       screen.getByRole("button", { name: "Playbook actions" }),
     );

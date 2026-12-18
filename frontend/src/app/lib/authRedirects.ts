@@ -2,10 +2,12 @@ const AUTH_REDIRECT_PATHS = new Set([
     "/assistant",
     "/login",
     "/reset-password",
+    "/signup/password",
     "/settings",
     "/onboarding/profile",
     "/onboarding/practice",
     "/onboarding/invitations",
+    "/onboarding/models",
 ]);
 
 export function safeAuthNext(

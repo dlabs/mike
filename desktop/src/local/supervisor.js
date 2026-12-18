@@ -28,7 +28,7 @@ const {
 const { loadOrCreateSecrets } = require("./secrets");
 const { startGateway } = require("./gateway");
 const { localEnvironment } = require("./environment");
-const { installBundledWorkflows } = require("./workflows");
+const { installBundledSkills } = require("./skills");
 
 const children = []; // [{name, proc}] in boot order
 let gatewayServer = null;
@@ -196,6 +196,36 @@ function findSoffice() {
 
 // --- The boot sequence ------------------------------------------------------
 
+/**
+ * The backend runs on Electron's bundled Node (ELECTRON_RUN_AS_NODE), not on
+ * a Node the user installs, so its engines floor is checked against that
+ * Node before the backend is spawned. Without this, an Electron downgrade or
+ * major change below backend/package.json's floor would crash the backend at boot
+ * inside undici (MIKE-BACKEND-3R). The backend's own check script (staged
+ * next to its package.json) runs on the same binary and flags the backend
+ * will get, so the rule lives in one place and the Node checked is the Node
+ * the backend runs on. It runs as a child process rather than a require():
+ * its path is only known at run time (repo checkout or app bundle).
+ * `env` is merged over process.env (tests use it to fake the version).
+ */
+function assertBackendNodeSupported(backendDir, env = {}) {
+  const check = spawnSync(
+    process.execPath,
+    [path.join(backendDir, "scripts", "check-node-version.cjs")],
+    { cwd: backendDir, env: { ...process.env, ...env, ELECTRON_RUN_AS_NODE: "1" }, encoding: "utf8" },
+  );
+  if (check.status !== 0) {
+    const problem = (check.stderr || "").trim() || String(check.error || `exit ${check.status}`);
+    throw new Error(`This build runs the backend on Electron's Node. ${problem}`);
+  }
+}
+
+function localModelPort() {
+  const port = Number(process.env.MIKE_E2E_OLLAMA_PORT);
+  return process.env.MIKE_USER_DATA_DIR && Number.isInteger(port) && port > 0 && port <= 65535
+    ? port : 11434;
+}
+
 async function startLocalStack(app, status = () => {}) {
   if (running) return { frontendUrl: FRONTEND_URL };
   if (booting) throw new Error("local stack is already starting");
@@ -279,8 +309,8 @@ async function startLocalStack(app, status = () => {}) {
 
     // 3. Product schema
     await schema.applySchema((fn) => withPg(secrets, fn), paths.backendDir, status);
-    status("Preparing local workflows…");
-    await withPg(secrets, (client) => installBundledWorkflows({
+    status("Preparing local skills…");
+    await withPg(secrets, (client) => installBundledSkills({
       client,
       backendDir: paths.backendDir,
       storageRoot: dirs.storage,
@@ -310,6 +340,7 @@ async function startLocalStack(app, status = () => {}) {
     // 6. Backend — Electron's own binary in Node mode, so no separate
     // runtime ships with the app.
     status("Starting Mike services…");
+    assertBackendNodeSupported(paths.backendDir);
     const soffice = findSoffice();
     spawnService("backend", process.execPath,
       [path.join(paths.backendDir, "dist", "index.js")], {
@@ -328,10 +359,13 @@ async function startLocalStack(app, status = () => {}) {
         SUPABASE_SECRET_KEY: secrets.serviceRoleKey,
         STORAGE_DRIVER: "fs",
         STORAGE_FS_ROOT: dirs.storage,
+        MIKE_DESKTOP_BACKEND: "1",
+        MIKE_DESKTOP_PI_JOURNAL_DIR: path.join(dirs.root, "pi-turn-journal"),
         BACKEND_PUBLIC_URL: BACKEND_URL,
         DOWNLOAD_SIGNING_SECRET: secrets.downloadSigningSecret,
         USER_API_KEYS_ENCRYPTION_SECRET: secrets.userApiKeysEncryptionSecret,
-        OLLAMA_BASE_URL: "http://127.0.0.1:11434/v1",
+        // Packaged UI tests isolate both the user profile and the model server.
+        OLLAMA_BASE_URL: `http://127.0.0.1:${localModelPort()}/v1`,
         // The backend's per-IP rate limits (backend/src/app.ts) are sized for
         // a shared server where one IP is one client among many. Here every
         // request is 127.0.0.1 and there is exactly one user, so the server
@@ -419,6 +453,7 @@ function localStackActive() {
 }
 
 module.exports = {
+  assertBackendNodeSupported,
   startLocalStack,
   stopLocalStack,
   localStackRunning,

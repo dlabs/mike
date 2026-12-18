@@ -273,7 +273,7 @@ begin
     delete from public.project_access_grants where email = old_email;
     delete from public.chat_access_grants where email = old_email;
     delete from public.tabular_review_access_grants where email = old_email;
-    delete from public.workflow_shares where shared_with_email = old_email;
+    delete from public.skill_shares where shared_with_email = old_email;
     return new;
   end if;
 
@@ -334,22 +334,22 @@ begin
      set email = new_email, updated_at = now()
    where email = old_email;
 
-  update public.workflow_shares as kept
+  update public.skill_shares as kept
      set role = moved.role
-    from public.workflow_shares as moved
+    from public.skill_shares as moved
    where moved.shared_with_email = old_email
      and kept.shared_with_email = new_email
-     and kept.workflow_id = moved.workflow_id
+     and kept.skill_id = moved.skill_id
      and (case moved.role when 'owner' then 2 when 'editor' then 1 else 0 end)
        > (case kept.role when 'owner' then 2 when 'editor' then 1 else 0 end);
-  delete from public.workflow_shares as moved
+  delete from public.skill_shares as moved
    where moved.shared_with_email = old_email
      and exists (
-       select 1 from public.workflow_shares as kept
-        where kept.workflow_id = moved.workflow_id
+       select 1 from public.skill_shares as kept
+        where kept.skill_id = moved.skill_id
           and kept.shared_with_email = new_email
      );
-  update public.workflow_shares
+  update public.skill_shares
      set shared_with_email = new_email
    where shared_with_email = old_email;
 
@@ -388,7 +388,7 @@ alter table public.auth_handoff_tickets enable row level security;
 
 -- ---------------------------------------------------------------------------
 -- Organizations / RBAC (multi-tenant)
--- Defined before projects/documents/workflows/tabular_reviews because those
+-- Defined before projects/documents/skills/tabular_reviews because those
 -- carry an org_id FK to organizations(id). See lib/access.ts for the
 -- owner/admin/member enforcement. SSO/SAML/SCIM are intentional extension points
 -- (future organizations.sso_config / scim_token).
@@ -423,6 +423,26 @@ create table if not exists public.organizations (
   -- Whose personal organization this is; set exactly when it is one.
   -- Deleting the account takes its personal organization with it.
   personal_user_id uuid references auth.users(id) on delete cascade,
+  -- Settings > Features and Settings > Model Preferences for work in the
+  -- organization's workspace, set by its owners and admins for every member
+  -- (in Personal the person's own user_profiles columns apply). They mirror
+  -- those columns; web_search likewise holds only the choices that differ
+  -- from the default.
+  title_model text,
+  tabular_model text,
+  memory_curator_model text,
+  subagent_model text,
+  subagent_reasoning text
+    constraint organizations_subagent_reasoning_check
+    check (subagent_reasoning in ('none', 'low', 'medium', 'high', 'xhigh', 'max')),
+  quick_actions_visible boolean not null default true,
+  response_details_visible boolean not null default false,
+  web_search jsonb not null default '{}'::jsonb
+    constraint organizations_web_search_check
+    check (
+      jsonb_typeof(web_search) = 'object'
+      and octet_length(web_search::text) <= 1000
+    ),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint organizations_personal_owner_check
@@ -439,7 +459,7 @@ alter table public.organizations enable row level security;
 -- Three roles. `owner` is accountable for the org: it alone deletes it and
 -- appoints or removes admins and other owners, and several people may hold it.
 -- `admin` runs it day to day: invitations, members and settings. `member`
--- collaborates. Owners can open every project and workflow in the org; an
+-- collaborates. Owners can open every project and skill in the org; an
 -- admin or member reaches only what they created, what was shared with them,
 -- and what is public (see project_access_role). Membership rows are written
 -- only by org creation (the creator, as owner) and by invitation acceptance.
@@ -638,16 +658,24 @@ create table if not exists public.user_api_keys (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
   provider text not null check (provider in ('claude', 'gemini', 'openai', 'mistral', 'openrouter', 'vercel', 'opencode-go', 'bedrock', 'azure', 'azure-foundry', 'vertex', 'xai', 'custom', 'courtlistener', 'brave', 'tavily', 'deepseek')),
-  encrypted_key text not null,
-  iv text not null,
-  auth_tag text not null,
+  -- Null only on a disabled key whose secret the idle cleanup erased: the
+  -- row stays as its owner's "off" switch for the provider
+  -- (20261215_07_stored_credential_last_used.sql).
+  encrypted_key text,
+  iv text,
+  auth_tag text,
   enabled boolean not null default true,
+  constraint user_api_keys_enabled_has_key
+    check (not enabled or (encrypted_key is not null and iv is not null and auth_tag is not null)),
   -- Non-secret companion to the key: {"region": ...} for Bedrock,
   -- {"endpoint": ...} for Azure OpenAI and Azure AI Foundry,
   -- {"location": ...} for Vertex AI, {"baseUrl": ...} for a custom
   -- OpenAI-compatible endpoint. Null for single-value keys.
   settings jsonb constraint user_api_keys_settings_check
     check (settings is null or jsonb_typeof(settings) = 'object'),
+  -- When the credential was last used to call the third party, written at
+  -- most hourly (20261215_07_stored_credential_last_used.sql).
+  last_used_at timestamptz default now(),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique(user_id, provider)
@@ -674,15 +702,23 @@ create table if not exists public.org_api_keys (
   provider text not null
     constraint org_api_keys_provider_check
     check (provider in ('claude', 'gemini', 'openai', 'mistral', 'openrouter', 'vercel', 'opencode-go', 'bedrock', 'azure', 'azure-foundry', 'vertex', 'xai', 'custom', 'courtlistener', 'brave', 'tavily', 'deepseek')),
-  encrypted_key text not null,
-  iv text not null,
-  auth_tag text not null,
+  -- Null only on a disabled key whose secret the idle cleanup erased: the
+  -- row stays as its owner's "off" switch for the provider
+  -- (20261215_07_stored_credential_last_used.sql).
+  encrypted_key text,
+  iv text,
+  auth_tag text,
   enabled boolean not null default true,
+  constraint org_api_keys_enabled_has_key
+    check (not enabled or (encrypted_key is not null and iv is not null and auth_tag is not null)),
   settings jsonb constraint org_api_keys_settings_check
     check (settings is null or jsonb_typeof(settings) = 'object'),
   -- Who saved the key last. Provenance for the organization's admins; the
   -- key outlives the account.
   updated_by uuid references auth.users(id) on delete set null,
+  -- When the credential was last used to call the third party, written at
+  -- most hourly (20261215_07_stored_credential_last_used.sql).
+  last_used_at timestamptz default now(),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique(org_id, provider)
@@ -899,12 +935,15 @@ create table if not exists public.user_mcp_connectors (
   enabled boolean not null default true,
   -- Write tools (user_mcp_connector_tools.requires_confirmation) wait for the
   -- user's approval in the assistant turn when this is set.
-  require_write_approval boolean not null default false,
+  require_write_approval boolean not null default true,
   read_only boolean not null default false,
   tool_policy jsonb not null default '{}'::jsonb,
   encrypted_auth_config text,
   auth_config_iv text,
   auth_config_tag text,
+  -- When the credential was last used to call the third party, written at
+  -- most hourly (20261215_07_stored_credential_last_used.sql).
+  last_used_at timestamptz default now(),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint user_mcp_connectors_workspace_member_fkey
@@ -1103,7 +1142,7 @@ alter table public.project_org_access_overrides enable row level security;
 -- Resolve exactly one sharing scope in one place instead of once per RPC.
 --
 -- Organization content is PRIVATE BY DEFAULT. Inside an organization a
--- project or workflow is reachable by, in this order:
+-- project or skill is reachable by, in this order:
 --   1. its creator                                  -> owner
 --   2. the organization's owners                    -> owner
 --      (so no matter is ever orphaned; admins get no standing of their own)
@@ -1121,7 +1160,7 @@ alter table public.project_org_access_overrides enable row level security;
 -- ---------------------------------------------------------------------------
 -- An organization's item with no Owner left
 -- ---------------------------------------------------------------------------
--- A private project or workflow belongs to its creator and to the people it
+-- A private project or skill belongs to its creator and to the people it
 -- was shared with: the organization's owners have no standing on it of their
 -- own. They take it over only once it has no Owner left among the
 -- organization's current members -- its creator has left (or their account is
@@ -1297,7 +1336,7 @@ create table if not exists public.documents (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint documents_library_kind_check
-    check (library_kind in ('file', 'template', 'workflow_asset'))
+    check (library_kind in ('file', 'template', 'skill_asset'))
 );
 
 create index if not exists idx_documents_user_project
@@ -1372,8 +1411,8 @@ create table if not exists public.upload_sessions (
       'document_create',
       'document_version_create',
       'document_version_replace',
-      'workflow_reference_create',
-      'workflow_reference_replace'
+      'skill_reference_create',
+      'skill_reference_replace'
     )
   ),
   constraint upload_sessions_destination_object_check
@@ -1558,11 +1597,12 @@ create index if not exists document_edits_version_id_idx
   on public.document_edits(version_id);
 
 -- ---------------------------------------------------------------------------
--- Workflows
+-- Skills
 -- ---------------------------------------------------------------------------
 
-create table if not exists public.workflows (
+create table if not exists public.skills (
   archived_at timestamptz,
+  creator_authored boolean not null default false,
   id uuid primary key default gen_random_uuid(),
   user_id uuid references auth.users(id) on delete set null,
   title text not null,
@@ -1575,81 +1615,81 @@ create table if not exists public.workflows (
   org_id uuid references public.organizations(id) on delete restrict,
   -- Same meaning as projects.visibility.
   visibility text not null default 'private'
-    constraint workflows_visibility_check
+    constraint skills_visibility_check
       check (visibility in ('private', 'organization')),
   created_at timestamptz not null default now(),
-  constraint workflows_visibility_scope_check
+  constraint skills_visibility_scope_check
     check (visibility = 'private' or org_id is not null)
 );
 
-create index if not exists idx_workflows_user
-  on public.workflows(user_id);
+create index if not exists idx_skills_user
+  on public.skills(user_id);
 
-create index if not exists idx_workflows_org
-  on public.workflows(org_id);
+create index if not exists idx_skills_org
+  on public.skills(org_id);
 
-create table if not exists public.hidden_workflows (
+create table if not exists public.hidden_skills (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
-  workflow_id text not null,
+  skill_id text not null,
   created_at timestamptz not null default now(),
-  unique(user_id, workflow_id)
+  unique(user_id, skill_id)
 );
 
-create index if not exists idx_hidden_workflows_user
-  on public.hidden_workflows(user_id);
+create index if not exists idx_hidden_skills_user
+  on public.hidden_skills(user_id);
 
-create table if not exists public.workflow_shares (
+create table if not exists public.skill_shares (
   id uuid primary key default gen_random_uuid(),
-  workflow_id uuid not null references public.workflows(id) on delete cascade,
+  skill_id uuid not null references public.skills(id) on delete cascade,
   shared_by_user_id uuid not null references auth.users(id) on delete cascade,
   shared_with_email text not null,
   role text not null default 'viewer'
     check (role in ('owner', 'editor', 'viewer')),
   created_at timestamptz not null default now(),
-  constraint workflow_shares_workflow_email_unique
-    unique(workflow_id, shared_with_email),
+  constraint skill_shares_skill_email_unique
+    unique(skill_id, shared_with_email),
   -- Canonical case, like every sibling grant table (project_access_grants,
   -- chat_access_grants, tabular_review_access_grants, org_invitations).
   -- Without it the unique constraint above treats A@x.com and a@x.com as two
   -- different recipients while the access lookups treat them as one.
-  constraint workflow_shares_email_lowercase
+  constraint skill_shares_email_lowercase
     check (shared_with_email = lower(shared_with_email))
 );
 
-create index if not exists workflow_shares_workflow_id_idx
-  on public.workflow_shares(workflow_id);
+create index if not exists skill_shares_skill_id_idx
+  on public.skill_shares(skill_id);
 
-create index if not exists workflow_shares_email_idx
-  on public.workflow_shares(shared_with_email);
+create index if not exists skill_shares_email_idx
+  on public.skill_shares(shared_with_email);
 
-create table if not exists public.workflow_org_access_overrides (
+create table if not exists public.skill_org_access_overrides (
   id uuid primary key default gen_random_uuid(),
-  workflow_id uuid not null references public.workflows(id) on delete cascade,
+  skill_id uuid not null references public.skills(id) on delete cascade,
   org_id uuid not null references public.organizations(id) on delete cascade,
   user_id uuid not null,
-  role text not null constraint workflow_org_access_overrides_role_check
+  role text not null constraint skill_org_access_overrides_role_check
     check (role in ('owner', 'editor', 'viewer', 'deny')),
   assigned_by uuid references auth.users(id) on delete set null,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique(workflow_id, user_id),
+  unique(skill_id, user_id),
   foreign key (org_id, user_id)
     references public.org_members(org_id, user_id) on delete cascade
 );
 
-create index if not exists idx_workflow_org_access_overrides_user
-  on public.workflow_org_access_overrides(user_id);
+create index if not exists idx_skill_org_access_overrides_user
+  on public.skill_org_access_overrides(user_id);
 
-alter table public.workflow_org_access_overrides enable row level security;
+alter table public.skill_org_access_overrides enable row level security;
 
--- The workflow half of "an organization's item with no Owner left" (see
+-- The skill half of "an organization's item with no Owner left" (see
 -- project_is_ownerless above), and the two functions that answer for either
 -- kind. They are SQL functions, checked when they are created, so they live
--- here: after the workflow tables they read.
-create or replace function public.workflow_is_ownerless(
-  p_workflow_id uuid,
-  p_workflow_user_id uuid,
+-- here: after the skill tables they read.
+create or replace function public.skill_is_ownerless(
+  p_skill_id uuid,
+  p_skill_user_id uuid,
   p_org_id uuid
 )
 returns boolean
@@ -1658,14 +1698,14 @@ stable
 set search_path = public
 as $$
   select p_org_id is not null
-    and not exists(select 1 from public.workflows where id=p_workflow_id and archived_at is not null)
+    and not exists(select 1 from public.skills where id=p_skill_id and archived_at is not null)
     and not exists (
       select 1 from public.org_members creator
-      where creator.org_id = p_org_id and creator.user_id = p_workflow_user_id
+      where creator.org_id = p_org_id and creator.user_id = p_skill_user_id
     )
     and not exists (
-      select 1 from public.workflow_org_access_overrides o
-      where o.workflow_id = p_workflow_id and o.role = 'owner'
+      select 1 from public.skill_org_access_overrides o
+      where o.skill_id = p_skill_id and o.role = 'owner'
     );
 $$;
 
@@ -1684,9 +1724,9 @@ as $$
       select public.project_is_ownerless(p.id, p.user_id, p.org_id)
       from public.projects p where p.id = p_item_id
     ), false)
-    when 'workflow' then coalesce((
-      select public.workflow_is_ownerless(w.id, w.user_id, w.org_id)
-      from public.workflows w where w.id = p_item_id
+    when 'skill' then coalesce((
+      select public.skill_is_ownerless(w.id, w.user_id, w.org_id)
+      from public.skills w where w.id = p_item_id
     ), false)
     else false
   end;
@@ -1700,22 +1740,43 @@ language sql
 stable
 set search_path = public
 as $$
+  -- project_is_ownerless / skill_is_ownerless, written as anti-joins so
+  -- the planner evaluates them for the whole set at once instead of calling
+  -- a function (three subqueries) per private item. Keep the conditions in
+  -- step with those functions: not archived, creator no longer a member of
+  -- the item's organization, and no 'owner' override.
   select 'project'::text, p.id
   from public.projects p
   where p.org_id = any(p_org_ids)
     and p.visibility <> 'organization'
-    and public.project_is_ownerless(p.id, p.user_id, p.org_id)
+    and p.archived_at is null
+    and not exists (
+      select 1 from public.org_members creator
+      where creator.org_id = p.org_id and creator.user_id = p.user_id
+    )
+    and not exists (
+      select 1 from public.project_org_access_overrides o
+      where o.project_id = p.id and o.role = 'owner'
+    )
   union all
-  select 'workflow'::text, w.id
-  from public.workflows w
+  select 'skill'::text, w.id
+  from public.skills w
   where w.org_id = any(p_org_ids)
     and w.visibility <> 'organization'
-    and public.workflow_is_ownerless(w.id, w.user_id, w.org_id);
+    and w.archived_at is null
+    and not exists (
+      select 1 from public.org_members creator
+      where creator.org_id = w.org_id and creator.user_id = w.user_id
+    )
+    and not exists (
+      select 1 from public.skill_org_access_overrides o
+      where o.skill_id = w.id and o.role = 'owner'
+    );
 $$;
 
-create or replace function public.workflow_access_role(
-  p_workflow_id uuid,
-  p_workflow_user_id uuid,
+create or replace function public.skill_access_role(
+  p_skill_id uuid,
+  p_skill_user_id uuid,
   p_org_id uuid,
   p_user_id text,
   p_user_email text
@@ -1726,45 +1787,45 @@ stable
 set search_path = public
 as $$
   select case
-    when exists(select 1 from public.workflows where id=p_workflow_id and archived_at is not null) then null
+    when exists(select 1 from public.skills where id=p_skill_id and archived_at is not null) then null
     when p_org_id is not null then (
       select case
-        when p_workflow_user_id::text = p_user_id then 'owner'
+        when p_skill_user_id::text = p_user_id then 'owner'
         -- As for projects: public, or left without an Owner.
         when m.role = 'owner' and (
           (
-            select workflow.visibility from public.workflows workflow
-            where workflow.id = p_workflow_id
+            select skill.visibility from public.skills skill
+            where skill.id = p_skill_id
           ) = 'organization'
-          or public.workflow_is_ownerless(
-            p_workflow_id, p_workflow_user_id, p_org_id
+          or public.skill_is_ownerless(
+            p_skill_id, p_skill_user_id, p_org_id
           )
         ) then 'owner'
         when o.role = 'deny' then null
         when o.role in ('owner', 'editor', 'viewer') then o.role
         when (
-          select workflow.visibility from public.workflows workflow
-          where workflow.id = p_workflow_id
+          select skill.visibility from public.skills skill
+          where skill.id = p_skill_id
         ) = 'organization' then 'editor'
         else null
       end
       from public.org_members m
-      left join public.workflow_org_access_overrides o
-        on o.workflow_id = p_workflow_id
+      left join public.skill_org_access_overrides o
+        on o.skill_id = p_skill_id
        and o.org_id = p_org_id
        and o.user_id = m.user_id
       where m.org_id = p_org_id and m.user_id::text = p_user_id
     )
-    when p_workflow_user_id::text = p_user_id then 'owner'
+    when p_skill_user_id::text = p_user_id then 'owner'
     else (
-      -- BOTH sides lowered. get_workflows_overview lists a share with
+      -- BOTH sides lowered. get_skills_overview lists a share with
       -- lower() on both, so a legacy mixed-case row listed for its recipient
       -- and then 404'd the moment they opened it (and re-sharing produced a
       -- second row rather than updating the first). The 02 migration
       -- normalizes the stored values and adds a lowercase CHECK; this stays
       -- symmetrical with the overview regardless.
-      select s.role from public.workflow_shares s
-      where s.workflow_id = p_workflow_id
+      select s.role from public.skill_shares s
+      where s.skill_id = p_skill_id
         and coalesce(p_user_email, '') <> ''
         and lower(s.shared_with_email) = lower(p_user_email)
       limit 1
@@ -1772,8 +1833,8 @@ as $$
   end;
 $$;
 
-create or replace function public.workflow_access_scope(
-  p_workflow_id uuid,
+create or replace function public.skill_access_scope(
+  p_skill_id uuid,
   p_org_id uuid,
   p_visibility text
 )
@@ -1786,33 +1847,33 @@ as $$
     when p_org_id is not null and p_visibility = 'organization'
       then 'organization'
     when p_org_id is not null and exists (
-      select 1 from public.workflow_org_access_overrides o
-      where o.workflow_id = p_workflow_id and o.role <> 'deny'
+      select 1 from public.skill_org_access_overrides o
+      where o.skill_id = p_skill_id and o.role <> 'deny'
     ) then 'shared'
     when p_org_id is null and exists (
-      select 1 from public.workflow_shares scope_share
-      where scope_share.workflow_id = p_workflow_id
+      select 1 from public.skill_shares scope_share
+      where scope_share.skill_id = p_skill_id
     ) then 'shared'
     else 'private'
   end;
 $$;
 
-create table if not exists public.default_workflow_installations (
+create table if not exists public.default_skill_installations (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
   default_key text not null,
-  workflow_id uuid references public.workflows(id) on delete set null,
+  skill_id uuid references public.skills(id) on delete set null,
   installed_at timestamptz not null default now(),
-  constraint default_workflow_installations_user_key_unique
+  constraint default_skill_installations_user_key_unique
     unique(user_id, default_key),
-  constraint default_workflow_installations_workflow_unique
-    unique(workflow_id)
+  constraint default_skill_installations_skill_unique
+    unique(skill_id)
 );
 
 create table if not exists public.quick_actions (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
-  workflow_id uuid not null references public.workflows(id) on delete cascade,
+  skill_id uuid not null references public.skills(id) on delete cascade,
   name text not null,
   prompt text not null default '',
   document_upload boolean not null default false,
@@ -1830,18 +1891,18 @@ create index if not exists quick_actions_user_order_idx
 create index if not exists quick_actions_user_surface_order_idx
   on public.quick_actions(user_id, surface, sort_order, created_at);
 
-create index if not exists quick_actions_workflow_idx
-  on public.quick_actions(workflow_id);
+create index if not exists quick_actions_skill_idx
+  on public.quick_actions(skill_id);
 
--- Workflow metadata is accessed through the backend service role only.
-alter table public.default_workflow_installations enable row level security;
+-- Skill metadata is accessed through the backend service role only.
+alter table public.default_skill_installations enable row level security;
 alter table public.quick_actions enable row level security;
-revoke all on public.default_workflow_installations from public, anon, authenticated;
+revoke all on public.default_skill_installations from public, anon, authenticated;
 revoke all on public.quick_actions from public, anon, authenticated;
 
-create table if not exists public.mike_workflows (
+create table if not exists public.mike_skills (
   id uuid primary key default gen_random_uuid(),
-  workflow_key text not null,
+  skill_key text not null,
   distribution text not null,
   version text,
   title text not null,
@@ -1868,56 +1929,56 @@ create table if not exists public.mike_workflows (
   active boolean not null default true,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  constraint mike_workflows_key_hash_unique
-    unique(workflow_key, content_hash),
-  constraint mike_workflows_distribution_check
+  constraint mike_skills_key_hash_unique
+    unique(skill_key, content_hash),
+  constraint mike_skills_distribution_check
     check(distribution in ('default', 'addon')),
-  constraint mike_workflows_type_check
+  constraint mike_skills_type_check
     check(type in ('assistant', 'tabular')),
-  constraint mike_workflows_source_commit_check
+  constraint mike_skills_source_commit_check
     check(source_commit is null or source_commit ~ '^[0-9a-f]{40}$'),
-  constraint mike_workflows_content_hash_check
+  constraint mike_skills_content_hash_check
     check(content_hash ~ '^[0-9a-f]{64}$')
 );
 
-create unique index if not exists mike_workflows_active_key_idx
-  on public.mike_workflows(workflow_key)
+create unique index if not exists mike_skills_active_key_idx
+  on public.mike_skills(skill_key)
   where active;
 
-create index if not exists mike_workflows_active_distribution_type_idx
-  on public.mike_workflows(active, distribution, type, title);
+create index if not exists mike_skills_active_distribution_type_idx
+  on public.mike_skills(active, distribution, type, title);
 
-create index if not exists mike_workflows_active_pack_idx
-  on public.mike_workflows(active, pack_key, title);
+create index if not exists mike_skills_active_pack_idx
+  on public.mike_skills(active, pack_key, title);
 
 alter table public.documents
-  add column if not exists workflow_id uuid
-  references public.workflows(id) on delete cascade;
+  add column if not exists skill_id uuid
+  references public.skills(id) on delete cascade;
 
-create index if not exists idx_documents_workflow
-  on public.documents(workflow_id, created_at)
-  where workflow_id is not null;
+create index if not exists idx_documents_skill
+  on public.documents(skill_id, created_at)
+  where skill_id is not null;
 
-create table if not exists public.mike_workflow_assets (
+create table if not exists public.mike_skill_assets (
   id uuid primary key default gen_random_uuid(),
-  mike_workflow_id uuid not null
-    references public.mike_workflows(id) on delete cascade,
+  mike_skill_id uuid not null
+    references public.mike_skills(id) on delete cascade,
   filename text not null,
   file_type text not null,
   storage_path text not null,
   size_bytes integer,
   content_hash text not null,
   created_at timestamptz not null default now(),
-  constraint mike_workflow_assets_name_unique
-    unique(mike_workflow_id, filename),
-  constraint mike_workflow_assets_hash_check
+  constraint mike_skill_assets_name_unique
+    unique(mike_skill_id, filename),
+  constraint mike_skill_assets_hash_check
     check(content_hash ~ '^[0-9a-f]{64}$')
 );
 
 -- Deprecated rollback-only objects. The unified-catalog backend never reads
 -- or writes these tables; they remain for one phased rollout so an older
 -- backend can be restored without losing the former add-on catalog.
-create table if not exists public.workflow_addons (
+create table if not exists public.skill_addons (
   id uuid primary key default gen_random_uuid(),
   addon_key text not null unique,
   pack_key text,
@@ -1938,21 +1999,21 @@ create table if not exists public.workflow_addons (
   active boolean not null default true,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  constraint workflow_addons_type_check
+  constraint skill_addons_type_check
     check(type in ('assistant', 'tabular'))
 );
 
-create index if not exists workflow_addons_active_type_idx
-  on public.workflow_addons(active, type, title);
+create index if not exists skill_addons_active_type_idx
+  on public.skill_addons(active, type, title);
 
-create index if not exists workflow_addons_active_pack_idx
-  on public.workflow_addons(active, pack_key, title);
+create index if not exists skill_addons_active_pack_idx
+  on public.skill_addons(active, pack_key, title);
 
 -- Replace the active catalog as one transaction. Content-addressed historical
--- rows remain available for old builtin-* workflow references.
-create or replace function public.replace_mike_workflows(
+-- rows remain available for old builtin-* skill references.
+create or replace function public.replace_mike_skills(
   p_source_commit text,
-  p_workflows jsonb
+  p_skills jsonb
 )
 returns void
 language plpgsql
@@ -1964,19 +2025,19 @@ declare
   asset_item jsonb;
   asset_items jsonb;
   jurisdiction_values text[];
-  workflow_uuid uuid;
+  skill_uuid uuid;
 begin
   if p_source_commit !~ '^[0-9a-f]{40}$' then
-    raise exception 'invalid workflow catalog source commit';
+    raise exception 'invalid skill catalog source commit';
   end if;
-  if jsonb_typeof(p_workflows) <> 'array' then
-    raise exception 'workflow catalog payload must be an array';
+  if jsonb_typeof(p_skills) <> 'array' then
+    raise exception 'skill catalog payload must be an array';
   end if;
 
-  perform pg_advisory_xact_lock(hashtextextended('mike_workflows', 0));
-  update public.mike_workflows set active = false where active;
+  perform pg_advisory_xact_lock(hashtextextended('mike_skills', 0));
+  update public.mike_skills set active = false where active;
 
-  for item in select value from jsonb_array_elements(p_workflows)
+  for item in select value from jsonb_array_elements(p_skills)
   loop
     jurisdiction_values := null;
     if jsonb_typeof(item->'jurisdictions') = 'array' then
@@ -1985,15 +2046,15 @@ begin
       from jsonb_array_elements_text(item->'jurisdictions');
     end if;
 
-    insert into public.mike_workflows (
-      workflow_key, distribution, version, title, description, type,
+    insert into public.mike_skills (
+      skill_key, distribution, version, title, description, type,
       prompt_md, columns_config, contributors, language, practice,
       jurisdictions, pack_key, pack_title, pack_description, pack_version,
       default_sort_order, quick_action_name, quick_action_prompt,
       document_upload, word_quick_action, word_quick_action_prompt,
       source_commit, content_hash, active, updated_at
     ) values (
-      item->>'workflow_key',
+      item->>'skill_key',
       item->>'distribution',
       nullif(item->>'version', ''),
       item->>'title',
@@ -2022,7 +2083,7 @@ begin
       true,
       now()
     )
-    on conflict (workflow_key, content_hash) do update set
+    on conflict (skill_key, content_hash) do update set
       distribution = excluded.distribution,
       version = excluded.version,
       title = excluded.title,
@@ -2047,26 +2108,26 @@ begin
       source_commit = excluded.source_commit,
       active = true,
       updated_at = now()
-    returning id into workflow_uuid;
+    returning id into skill_uuid;
 
-    delete from public.mike_workflow_assets
-    where mike_workflow_id = workflow_uuid;
+    delete from public.mike_skill_assets
+    where mike_skill_id = skill_uuid;
 
     -- reference_files remains a rollout-only alias for catalog payloads
-    -- produced immediately before workflow assets were renamed.
+    -- produced immediately before skill assets were renamed.
     asset_items := coalesce(item->'assets', item->'reference_files');
     if asset_items is not null then
       if jsonb_typeof(asset_items) <> 'array' then
-        raise exception 'workflow assets must be an array';
+        raise exception 'skill assets must be an array';
       end if;
       for asset_item in
         select value from jsonb_array_elements(asset_items)
       loop
-        insert into public.mike_workflow_assets (
-          mike_workflow_id, filename, file_type, storage_path,
+        insert into public.mike_skill_assets (
+          mike_skill_id, filename, file_type, storage_path,
           size_bytes, content_hash
         ) values (
-          workflow_uuid,
+          skill_uuid,
           asset_item->>'filename',
           asset_item->>'file_type',
           asset_item->>'storage_path',
@@ -2080,9 +2141,9 @@ end;
 $$;
 
 -- Install each user's editable defaults and Quick Actions atomically. The
--- installation row remains after a default workflow is deleted so it is not
+-- installation row remains after a default skill is deleted so it is not
 -- silently recreated on a later request.
-create or replace function public.install_missing_default_workflows(
+create or replace function public.install_missing_default_skills(
   p_user_id text
 )
 returns integer
@@ -2091,29 +2152,29 @@ security definer
 set search_path = public
 as $$
 declare
-  catalog_item public.mike_workflows%rowtype;
-  workflow_uuid uuid;
+  catalog_item public.mike_skills%rowtype;
+  skill_uuid uuid;
   installed_count integer := 0;
 begin
   perform pg_advisory_xact_lock(hashtextextended(p_user_id, 0));
 
   for catalog_item in
     select catalog.*
-    from public.mike_workflows catalog
+    from public.mike_skills catalog
     where catalog.active
       and catalog.distribution = 'default'
-    order by catalog.default_sort_order nulls last, catalog.workflow_key
+    order by catalog.default_sort_order nulls last, catalog.skill_key
   loop
     if exists (
       select 1
-      from public.default_workflow_installations installation
+      from public.default_skill_installations installation
       where installation.user_id::text = p_user_id
-        and installation.default_key = catalog_item.workflow_key
+        and installation.default_key = catalog_item.skill_key
     ) then
       continue;
     end if;
 
-    insert into public.workflows (
+    insert into public.skills (
       user_id, title, type, prompt_md, columns_config,
       language, practice, jurisdictions
     ) values (
@@ -2126,22 +2187,22 @@ begin
       coalesce(nullif(catalog_item.practice, ''), 'General Transactions'),
       coalesce(catalog_item.jurisdictions, array['General']::text[])
     )
-    returning id into workflow_uuid;
+    returning id into skill_uuid;
 
-    insert into public.default_workflow_installations (
-      user_id, default_key, workflow_id
+    insert into public.default_skill_installations (
+      user_id, default_key, skill_id
     ) values (
-      p_user_id::uuid, catalog_item.workflow_key, workflow_uuid
+      p_user_id::uuid, catalog_item.skill_key, skill_uuid
     );
 
     if catalog_item.type = 'assistant'
        and catalog_item.quick_action_name is not null then
       insert into public.quick_actions (
-        user_id, workflow_id, name, prompt, document_upload,
+        user_id, skill_id, name, prompt, document_upload,
         enabled, sort_order, surface
       ) values (
         p_user_id::uuid,
-        workflow_uuid,
+        skill_uuid,
         catalog_item.quick_action_name,
         coalesce(catalog_item.quick_action_prompt, ''),
         catalog_item.document_upload,
@@ -2152,15 +2213,15 @@ begin
 
       if catalog_item.word_quick_action then
         insert into public.quick_actions (
-          user_id, workflow_id, name, prompt, document_upload,
+          user_id, skill_id, name, prompt, document_upload,
           enabled, sort_order, surface
         ) values (
           p_user_id::uuid,
-          workflow_uuid,
+          skill_uuid,
           catalog_item.quick_action_name,
           coalesce(
             catalog_item.word_quick_action_prompt,
-            'Execute this workflow on this Word document.'
+            'Execute this skill on this Word document.'
           ),
           false,
           true,
@@ -2178,8 +2239,8 @@ end;
 $$;
 
 -- Deprecated rollback-only overload used by backend releases that predate
--- mike_workflows. New code calls the one-argument function above.
-create or replace function public.install_missing_default_workflows(
+-- mike_skills. New code calls the one-argument function above.
+create or replace function public.install_missing_default_skills(
   p_user_id text,
   p_defaults jsonb
 )
@@ -2190,7 +2251,7 @@ set search_path = public
 as $$
 declare
   item jsonb;
-  workflow_uuid uuid;
+  skill_uuid uuid;
   installed_count integer := 0;
   jurisdiction_values text[];
 begin
@@ -2204,7 +2265,7 @@ begin
 
     if exists (
       select 1
-      from public.default_workflow_installations dwi
+      from public.default_skill_installations dwi
       where dwi.user_id::text = p_user_id
         and dwi.default_key = item->>'default_key'
     ) then
@@ -2221,7 +2282,7 @@ begin
       end
     );
 
-    insert into public.workflows (
+    insert into public.skills (
       user_id,
       title,
       type,
@@ -2244,22 +2305,22 @@ begin
       coalesce(nullif(item->>'practice', ''), 'General Transactions'),
       jurisdiction_values
     )
-    returning id into workflow_uuid;
+    returning id into skill_uuid;
 
-    insert into public.default_workflow_installations (
+    insert into public.default_skill_installations (
       user_id,
       default_key,
-      workflow_id
+      skill_id
     ) values (
       p_user_id::uuid,
       item->>'default_key',
-      workflow_uuid
+      skill_uuid
     );
 
     if item->>'type' = 'assistant' then
       insert into public.quick_actions (
         user_id,
-        workflow_id,
+        skill_id,
         name,
         prompt,
         document_upload,
@@ -2268,7 +2329,7 @@ begin
         surface
       ) values (
         p_user_id::uuid,
-        workflow_uuid,
+        skill_uuid,
         coalesce(nullif(trim(item->>'quick_action_name'), ''), item->>'title'),
         coalesce(item->>'quick_action_prompt', ''),
         coalesce((item->>'document_upload')::boolean, false),
@@ -2280,7 +2341,7 @@ begin
       if coalesce((item->>'word_quick_action')::boolean, false) then
         insert into public.quick_actions (
           user_id,
-          workflow_id,
+          skill_id,
           name,
           prompt,
           document_upload,
@@ -2289,11 +2350,11 @@ begin
           surface
         ) values (
           p_user_id::uuid,
-          workflow_uuid,
+          skill_uuid,
           coalesce(nullif(trim(item->>'quick_action_name'), ''), item->>'title'),
           coalesce(
             item->>'word_quick_action_prompt',
-            'Execute this workflow on this Word document.'
+            'Execute this skill on this Word document.'
           ),
           false,
           true,
@@ -2310,11 +2371,11 @@ begin
 end;
 $$;
 
--- Review queue for user-submitted workflows that may later be published to the
--- open-source workflow repository. The backend writes with the service role.
-create table if not exists public.workflow_open_source_submissions (
+-- Review queue for user-submitted skills that may later be published to the
+-- open-source skill repository. The backend writes with the service role.
+create table if not exists public.skill_open_source_submissions (
   id uuid primary key default gen_random_uuid(),
-  workflow_id uuid not null references public.workflows(id) on delete cascade,
+  skill_id uuid not null references public.skills(id) on delete cascade,
   submitted_by_user_id uuid not null references auth.users(id) on delete cascade,
   submitter_email text,
   submitter_name text,
@@ -2325,181 +2386,25 @@ create table if not exists public.workflow_open_source_submissions (
   updated_at timestamptz not null default now(),
   reviewed_at timestamptz,
   review_notes text,
-  constraint workflow_open_source_submissions_status_check
+  constraint skill_open_source_submissions_status_check
     check (status in ('pending', 'approved', 'rejected')),
-  constraint workflow_open_source_submissions_contributor_mode_check
+  constraint skill_open_source_submissions_contributor_mode_check
     check (contributor_mode in ('named', 'anonymous'))
 );
 
-create unique index if not exists idx_workflow_open_source_submissions_pending
-  on public.workflow_open_source_submissions(workflow_id, submitted_by_user_id)
+create unique index if not exists idx_skill_open_source_submissions_pending
+  on public.skill_open_source_submissions(skill_id, submitted_by_user_id)
   where status = 'pending';
 
-create index if not exists idx_workflow_open_source_submissions_reviewer_queue
-  on public.workflow_open_source_submissions(status, submitted_at desc);
+create index if not exists idx_skill_open_source_submissions_reviewer_queue
+  on public.skill_open_source_submissions(status, submitted_at desc);
 
-create index if not exists idx_workflow_open_source_submissions_submitter
-  on public.workflow_open_source_submissions(submitted_by_user_id, submitted_at desc);
+create index if not exists idx_skill_open_source_submissions_submitter
+  on public.skill_open_source_submissions(submitted_by_user_id, submitted_at desc);
 
-alter table public.workflow_open_source_submissions enable row level security;
+alter table public.skill_open_source_submissions enable row level security;
 
-create or replace function public.get_workflows_overview(
-  p_user_id text,
-  p_user_email text default null,
-  p_type text default null
-)
-returns table (
-  id uuid,
-  user_id text,
-  org_id uuid,
-  access_scope text,
-  organization_name text,
-  title text,
-  type text,
-  prompt_md text,
-  columns_config jsonb,
-  language text,
-  practice text,
-  jurisdictions text[],
-  is_system boolean,
-  created_at timestamptz,
-  allow_edit boolean,
-  is_owner boolean,
-  shared_by_name text
-)
-language sql
-stable
-as $$
-  with owned as (
-    select
-      w.id,
-      w.user_id::text as user_id,
-      w.org_id,
-      public.workflow_access_scope(w.id, w.org_id, w.visibility) as access_scope,
-      (
-        select nullif(trim(o.name), '')
-        from public.organizations o
-        where o.id = w.org_id
-      ) as organization_name,
-      w.title,
-      w.type,
-      w.prompt_md,
-      w.columns_config,
-      w.language,
-      w.practice,
-      w.jurisdictions,
-      false as is_system,
-      w.created_at,
-      true as allow_edit,
-      true as is_owner,
-      null::text as shared_by_name,
-      0 as sort_bucket
-    from public.workflows w
-    where w.user_id::text = p_user_id
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-      and (p_type is null or w.type = p_type)
-  ),
-  shared as (
-    select
-      w.id,
-      w.user_id::text as user_id,
-      w.org_id,
-      'shared'::text as access_scope,
-      null::text as organization_name,
-      w.title,
-      w.type,
-      w.prompt_md,
-      w.columns_config,
-      w.language,
-      w.practice,
-      w.jurisdictions,
-      false as is_system,
-      w.created_at,
-      (ws.role in ('owner', 'editor')) as allow_edit,
-      (ws.role = 'owner') as is_owner,
-      nullif(trim(up.display_name), '') as shared_by_name,
-      1 as sort_bucket
-    from public.workflow_shares ws
-    join public.workflows w
-      on w.id = ws.workflow_id
-    left join public.user_profiles up
-      on up.user_id::text = ws.shared_by_user_id::text
-    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
-      and w.org_id is null
-      and (p_type is null or w.type = p_type)
-  ),
-  org_shared as (
-    -- Workflows in an org the caller belongs to. Admins default to Owner and
-    -- Members default to Editor; per-workflow overrides may narrow either.
-    -- Mirrors resolveWorkflowAccess in routes/workflows.ts, so a row's
-    -- affordances in the list match what the detail route will allow.
-    select
-      w.id,
-      w.user_id::text as user_id,
-      w.org_id,
-      public.workflow_access_scope(w.id, w.org_id, w.visibility) as access_scope,
-      (
-        select nullif(trim(o.name), '')
-        from public.organizations o
-        where o.id = w.org_id
-      ) as organization_name,
-      w.title,
-      w.type,
-      w.prompt_md,
-      w.columns_config,
-      w.language,
-      w.practice,
-      w.jurisdictions,
-      false as is_system,
-      w.created_at,
-      (public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) in ('owner', 'editor')) as allow_edit,
-      (public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) = 'owner') as is_owner,
-      nullif(trim(up.display_name), '') as shared_by_name,
-      2 as sort_bucket
-    from public.workflows w
-    left join public.user_profiles up
-      on up.user_id::text = w.user_id::text
-    where w.org_id is not null
-      and (w.user_id is null or w.user_id::text <> p_user_id)
-      and (p_type is null or w.type = p_type)
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-  ),
-  visible_workflows as (
-    select * from owned
-    union all
-    select * from shared
-    union all
-    select * from org_shared
-  )
-  select
-    vw.id,
-    vw.user_id,
-    vw.org_id,
-    vw.access_scope,
-    vw.organization_name,
-    vw.title,
-    vw.type,
-    vw.prompt_md,
-    vw.columns_config,
-    vw.language,
-    vw.practice,
-    vw.jurisdictions,
-    vw.is_system,
-    vw.created_at,
-    vw.allow_edit,
-    vw.is_owner,
-    vw.shared_by_name
-  from visible_workflows vw
-  order by vw.sort_bucket asc, vw.created_at desc;
-$$;
+
 
 -- ---------------------------------------------------------------------------
 -- Assistant chats
@@ -2683,80 +2588,6 @@ as $$
 $$;
 
 drop function if exists public.get_chats_overview(text, text, integer, integer, timestamptz, uuid);
-create or replace function public.get_chats_overview(
-  p_user_id text,
-  p_user_email text,
-  p_limit integer default null,
-  p_offset integer default 0,
-  p_before_updated_at timestamptz default null,
-  p_before_id uuid default null,
-  p_workspace text default null
-)
-returns table (
-  id uuid,
-  project_id uuid,
-  user_id text,
-  title text,
-  model text,
-  created_at timestamptz,
-  updated_at timestamptz,
-  project_name text,
-  is_owner boolean,
-  access_role text
-)
-language sql
-stable
-set search_path = public
-as $$
-  select
-    c.id,
-    c.project_id,
-    c.user_id::text as user_id,
-    c.title,
-    c.model,
-    c.created_at,
-    c.updated_at,
-    p.name as project_name,
-    -- Provenance ("I started this thread"), not a role: the ladder itself is
-    -- lib/permissions.ts, and the creator branch of ensureChatAccess is what
-    -- turns this into Owner standing.
-    coalesce(c.user_id::text = p_user_id, false) as is_owner,
-    -- The SAME verdict the predicate below filters on, served to the caller.
-    -- Serving only is_owner was not enough: the client must distinguish
-    -- Editor and Viewer from Owner so its actions match the server verdict.
-    -- One evaluation, one truth: the lateral computes the role once and both
-    -- the column and the WHERE read it.
-    verdict.role as access_role
-  from public.chats c
-  left join public.projects p on p.id = c.project_id
-  cross join lateral (
-    select public.chat_access_role(
-             c.id,
-             c.user_id,
-             c.project_id,
-             c.org_id,
-             p_user_id,
-             p_user_email
-           ) as role
-  ) verdict
-  -- The whole predicate, in one call.
-  -- The join above is for project_name only; the function resolves the
-  -- project itself.
-  where verdict.role is not null
-    and public.workspace_matches(p_workspace, c.org_id)
-    and (
-      p_before_updated_at is null
-      or c.updated_at < p_before_updated_at
-      or (c.updated_at = p_before_updated_at and c.id > p_before_id)
-    )
-  order by c.updated_at desc, c.id asc
-  limit case
-    when p_limit is null then null
-    else greatest(1, least(p_limit, 100))
-  end
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
-
 create table if not exists public.chat_messages (
   id uuid primary key default gen_random_uuid(),
   chat_id uuid not null references public.chats(id) on delete cascade,
@@ -2767,7 +2598,7 @@ create table if not exists public.chat_messages (
   role text not null,
   content jsonb,
   files jsonb,
-  workflow jsonb,
+  skill jsonb,
   playbook jsonb,
   citations jsonb,
   created_at timestamptz not null default now()
@@ -2836,7 +2667,7 @@ $$;
 
 drop trigger if exists chat_messages_touch_chat on public.chat_messages;
 create trigger chat_messages_touch_chat
-after insert or update of content, files, workflow, citations
+after insert or update of content, files, skill, citations
 on public.chat_messages
 for each row execute function public.touch_chat_from_message();
 
@@ -2977,6 +2808,9 @@ create table if not exists public.word_chats (
   title text,
   model text,
   reasoning_level text check (reasoning_level in ('none', 'low', 'medium', 'high', 'xhigh', 'max')),
+  -- The organization whose workspace its author started it in, fixed at
+  -- creation, like a chat started on its own. Null is personal.
+  org_id uuid references public.organizations(id) on delete restrict,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -2984,8 +2818,15 @@ create table if not exists public.word_chats (
 create index if not exists idx_word_chats_document_updated
   on public.word_chats(word_document_id, updated_at desc);
 
+-- The task pane lists one document's chats in one workspace, newest first.
+create index if not exists idx_word_chats_document_org_updated
+  on public.word_chats(word_document_id, org_id, updated_at desc);
+
 create index if not exists idx_word_chats_user
   on public.word_chats(user_id);
+
+-- Purging an organization deletes its Word chats by organization.
+create index if not exists idx_word_chats_org on public.word_chats(org_id);
 
 create table if not exists public.word_chat_messages (
   id uuid primary key default gen_random_uuid(),
@@ -2997,7 +2838,7 @@ create table if not exists public.word_chat_messages (
   role text not null check (role in ('user', 'assistant')),
   content jsonb,
   files jsonb,
-  workflow jsonb,
+  skill jsonb,
   playbook jsonb,
   citations jsonb,
   created_at timestamptz not null default now()
@@ -3081,7 +2922,7 @@ create table if not exists public.tabular_reviews (
   model text,
   columns_config jsonb,
   document_ids jsonb,
-  workflow_id uuid references public.workflows(id) on delete set null,
+  skill_id uuid references public.skills(id) on delete set null,
   practice text,
   document_grouping text not null default 'document' check (document_grouping in ('document', 'folder')),
   active_generation_id uuid,
@@ -3212,7 +3053,7 @@ grant execute on function public.chat_access_role(uuid, uuid, uuid, uuid, text, 
   to service_role;
 grant execute on function public.review_access_role(uuid, uuid, uuid, uuid, text, text)
   to service_role;
-grant execute on function public.workflow_access_role(uuid, uuid, uuid, text, text)
+grant execute on function public.skill_access_role(uuid, uuid, uuid, text, text)
   to service_role;
 revoke all on function public.org_is_team(uuid)
   from public, anon, authenticated;
@@ -3223,7 +3064,7 @@ grant execute on function public.standalone_org_access_role(uuid, uuid, text, te
   to service_role;
 revoke all on function public.project_is_ownerless(uuid, uuid, uuid)
   from public, anon, authenticated;
-revoke all on function public.workflow_is_ownerless(uuid, uuid, uuid)
+revoke all on function public.skill_is_ownerless(uuid, uuid, uuid)
   from public, anon, authenticated;
 revoke all on function public.org_item_is_ownerless(text, uuid)
   from public, anon, authenticated;
@@ -3231,102 +3072,14 @@ revoke all on function public.ownerless_org_item_ids(uuid[])
   from public, anon, authenticated;
 grant execute on function public.project_is_ownerless(uuid, uuid, uuid)
   to service_role;
-grant execute on function public.workflow_is_ownerless(uuid, uuid, uuid)
+grant execute on function public.skill_is_ownerless(uuid, uuid, uuid)
   to service_role;
 grant execute on function public.org_item_is_ownerless(text, uuid)
   to service_role;
 grant execute on function public.ownerless_org_item_ids(uuid[])
   to service_role;
 
-create or replace function public.get_projects_overview(
-  p_user_id text,
-  p_user_email text default null
-)
-returns table (
-  id uuid,
-  user_id text,
-  org_id uuid,
-  access_scope text,
-  organization_name text,
-  name text,
-  cm_number text,
-  practice text,
-  created_at timestamptz,
-  updated_at timestamptz,
-  is_owner boolean,
-  owner_display_name text,
-  owner_email text,
-  access_role text,
-  document_count integer,
-  chat_count integer,
-  review_count integer
-)
-language sql
-stable
-as $$
-  with visible_projects as (
-    select p.*
-    from public.projects p
-    where public.project_access_role(
-      p.id, p.user_id, p.org_id, p_user_id, p_user_email
-    ) is not null
-  ),
-  document_counts as (
-    select d.project_id, count(*)::integer as document_count
-    from public.documents d
-    where d.project_id in (select vp.id from visible_projects vp)
-    group by d.project_id
-  ),
-  chat_counts as (
-    select c.project_id, count(*)::integer as chat_count
-    from public.chats c
-    where c.project_id in (select vp.id from visible_projects vp)
-    group by c.project_id
-  ),
-  review_counts as (
-    select tr.project_id, count(*)::integer as review_count
-    from public.tabular_reviews tr
-    where tr.project_id in (select vp.id from visible_projects vp)
-    group by tr.project_id
-  )
-  select
-    vp.id,
-    vp.user_id::text as user_id,
-    vp.org_id,
-    public.project_access_scope(vp.id, vp.org_id, vp.visibility) as access_scope,
-    (
-      select nullif(trim(o.name), '')
-      from public.organizations o
-      where o.id = vp.org_id
-    ) as organization_name,
-    vp.name,
-    vp.cm_number,
-    vp.practice,
-    vp.created_at,
-    vp.updated_at,
-    coalesce(vp.user_id::text = p_user_id, false) as is_owner,
-    nullif(trim(up.display_name), '') as owner_display_name,
-    -- Populated at last. The column has always been declared and always
-    -- returned NULL, so the UI's "ask the project admin" line had no address
-    -- to render and silently collapsed to nothing.
-    up.email as owner_email,
-    public.project_access_role(
-      vp.id, vp.user_id, vp.org_id, p_user_id, p_user_email
-    ) as access_role,
-    coalesce(dc.document_count, 0) as document_count,
-    coalesce(cc.chat_count, 0) as chat_count,
-    coalesce(rc.review_count, 0) as review_count
-  from visible_projects vp
-  left join public.user_profiles up
-    on up.user_id::text = vp.user_id::text
-  left join document_counts dc
-    on dc.project_id = vp.id
-  left join chat_counts cc
-    on cc.project_id = vp.id
-  left join review_counts rc
-    on rc.project_id = vp.id
-  order by vp.created_at desc;
-$$;
+
 
 create table if not exists public.tabular_review_rows (
   id uuid primary key default gen_random_uuid(),
@@ -3368,8 +3121,20 @@ create table if not exists public.tabular_cells (
   citations jsonb,
   status text not null default 'pending',
   generation_id uuid,
+  cache_revision uuid not null default '00000000-0000-0000-0000-000000000000',
   created_at timestamptz not null default now()
 );
+
+create or replace function public.stamp_tabular_cell_revision()
+returns trigger language plpgsql set search_path = pg_catalog as $$
+begin
+  new.cache_revision := gen_random_uuid();
+  return new;
+end;
+$$;
+drop trigger if exists stamp_tabular_cell_revision on public.tabular_cells;
+create trigger stamp_tabular_cell_revision before insert or update on public.tabular_cells
+for each row execute function public.stamp_tabular_cell_revision();
 
 create or replace function public.begin_tabular_review_generation(
   target_review_id uuid,
@@ -3464,7 +3229,7 @@ create or replace function public.get_tabular_review_history_status(
   p_user_email text,
   p_review_ids uuid[]
 )
-returns table (id uuid, is_running boolean, is_complete boolean)
+returns table (id uuid, is_running boolean, is_complete boolean, updated_at timestamptz, title text, project_id uuid, org_id uuid)
 language sql
 stable
 set search_path = public
@@ -3485,7 +3250,7 @@ as $$
               and c.column_index = (col->>'index')::integer
               and c.status = 'done' and c.content is not null
           )
-      ) as is_complete
+      ) as is_complete, tr.updated_at, tr.title, tr.project_id, tr.org_id
   from public.tabular_reviews tr
   where tr.id = any(p_review_ids)
     and public.review_access_role(
@@ -3499,246 +3264,13 @@ grant execute on function public.get_tabular_review_history_status(text, text, u
   to service_role;
 
 drop function if exists public.get_tabular_reviews_overview(text, text, text, text, integer, integer, text, text, text, text);
-create or replace function public.get_tabular_reviews_overview(
-  p_user_id text,
-  p_user_email text,
-  p_project_id text,
-  p_scope text,
-  p_limit integer,
-  p_offset integer,
-  p_search_term text,
-  p_sort_key text,
-  p_sort_direction text,
-  p_workspace text default null,
-  p_owner_user_id text default null
-)
-returns table (
-  id uuid,
-  project_id uuid,
-  user_id text,
-  title text,
-  columns_config jsonb,
-  document_ids jsonb,
-  workflow_id uuid,
-  created_at timestamptz,
-  updated_at timestamptz,
-  is_owner boolean,
-  access_role text,
-  document_count integer
-)
-language sql
-stable
-as $$
-  with accessible_projects as (
-    select p.id
-    from public.projects p
-    where public.project_access_role(
-      p.id, p.user_id, p.org_id, p_user_id, p_user_email
-    ) is not null
-  ),
-  visible_reviews as (
-    select tr.*
-    from public.tabular_reviews tr
-    where (p_project_id is null or tr.project_id::text = p_project_id)
-      and public.workspace_matches(p_workspace, tr.org_id)
-      and (p_owner_user_id is null or tr.user_id::text = p_owner_user_id)
-      and (
-        coalesce(p_scope, 'all') = 'all'
-        or (p_scope = 'in-project' and tr.project_id is not null)
-        or (p_scope = 'standalone' and tr.project_id is null)
-      )
-      and (
-        p_search_term is null
-        or p_search_term = ''
-        or lower(tr.title) like
-          '%' ||
-          replace(
-            replace(
-              replace(lower(p_search_term), '\', '\\'),
-              '%',
-              '\%'
-            ),
-            '_',
-            '\_'
-          ) ||
-          '%'
-          escape '\'
-      )
-      and (
-        p_project_id is null
-        or exists (
-          select 1
-          from accessible_projects ap
-          where ap.id::text = p_project_id
-        )
-      )
-      and public.review_access_role(
-        tr.id, tr.user_id, tr.project_id, tr.org_id,
-        p_user_id, p_user_email
-      ) is not null
-  ),
-  cell_document_counts as (
-    select
-      tc.review_id,
-      count(distinct tc.document_id)::integer as document_count
-    from public.tabular_cells tc
-    where tc.review_id in (
-      select vr.id
-      from visible_reviews vr
-      where jsonb_typeof(vr.document_ids) is distinct from 'array'
-    )
-    group by tc.review_id
-  ),
-  review_document_counts as (
-    select
-      vr.id,
-      case
-        when jsonb_typeof(vr.document_ids) = 'array'
-          then (
-            select count(distinct doc_id.value)::integer
-            from jsonb_array_elements_text(vr.document_ids) as doc_id(value)
-          )
-        else coalesce(cdc.document_count, 0)
-      end as document_count
-    from visible_reviews vr
-    left join cell_document_counts cdc
-      on cdc.review_id = vr.id
-  )
-  select
-    vr.id,
-    vr.project_id,
-    vr.user_id::text as user_id,
-    vr.title,
-    vr.columns_config,
-    vr.document_ids,
-    vr.workflow_id,
-    vr.created_at,
-    vr.updated_at,
-    coalesce(vr.user_id::text = p_user_id, false) as is_owner,
-    public.review_access_role(
-      vr.id, vr.user_id, vr.project_id, vr.org_id,
-      p_user_id, p_user_email
-    ) as access_role,
-    rdc.document_count
-  from visible_reviews vr
-  join review_document_counts rdc
-    on rdc.id = vr.id
-  order by
-    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vr.title, '')) else null end asc,
-    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vr.title, '')) else null end desc,
-    case when p_sort_key = 'columns' and p_sort_direction = 'asc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end asc,
-    case when p_sort_key = 'columns' and p_sort_direction = 'desc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end desc,
-    case when p_sort_key = 'documents' and p_sort_direction = 'asc' then rdc.document_count else null end asc,
-    case when p_sort_key = 'documents' and p_sort_direction = 'desc' then rdc.document_count else null end desc,
-    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then coalesce(vr.updated_at, vr.created_at) else null end asc,
-    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then coalesce(vr.updated_at, vr.created_at) else null end desc,
-    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vr.created_at else null end asc,
-    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vr.created_at else null end desc,
-    vr.created_at desc,
-    vr.id asc
-  limit greatest(coalesce(p_limit, 20), 1)
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
 
-create or replace function public.get_tabular_reviews_overview(
-  p_user_id text,
-  p_user_email text default null,
-  p_project_id text default null
-)
-returns table (
-  id uuid,
-  project_id uuid,
-  user_id text,
-  title text,
-  columns_config jsonb,
-  document_ids jsonb,
-  workflow_id uuid,
-  created_at timestamptz,
-  updated_at timestamptz,
-  is_owner boolean,
-  access_role text,
-  document_count integer
-)
-language sql
-stable
-as $$
-  select *
-  from public.get_tabular_reviews_overview(
-    p_user_id, p_user_email, p_project_id, 'all', 2147483647, 0,
-    null, 'created', 'desc'
-  );
-$$;
+
+
 
 drop function if exists public.get_tabular_review_ids_overview(text, text, text, text, text, integer, integer);
 drop function if exists public.get_tabular_review_ids_overview(text, text, text, text, text, integer, integer, text);
-create or replace function public.get_tabular_review_ids_overview(
-  p_user_id text,
-  p_user_email text,
-  p_project_id text,
-  p_scope text,
-  p_search_term text,
-  p_limit integer,
-  p_offset integer,
-  p_workspace text default null,
-  p_owner_user_id text default null
-)
-returns table (
-  id uuid,
-  user_id text
-)
-language sql
-stable
-as $$
-  with accessible_projects as (
-    select p.id
-    from public.projects p
-    where public.project_access_role(
-      p.id, p.user_id, p.org_id, p_user_id, p_user_email
-    ) is not null
-  )
-  select tr.id, tr.user_id::text as user_id
-  from public.tabular_reviews tr
-  where (p_project_id is null or tr.project_id::text = p_project_id)
-    and public.workspace_matches(p_workspace, tr.org_id)
-    and (p_owner_user_id is null or tr.user_id::text = p_owner_user_id)
-    and (
-      coalesce(p_scope, 'all') = 'all'
-      or (p_scope = 'in-project' and tr.project_id is not null)
-      or (p_scope = 'standalone' and tr.project_id is null)
-    )
-    and (
-      p_search_term is null
-      or p_search_term = ''
-      or lower(tr.title) like
-        '%' ||
-        replace(
-          replace(
-            replace(lower(p_search_term), '\', '\\'),
-            '%',
-            '\%'
-          ),
-          '_',
-          '\_'
-        ) ||
-        '%'
-        escape '\'
-    )
-    and (
-      p_project_id is null
-      or exists (
-        select 1
-        from accessible_projects ap
-        where ap.id::text = p_project_id
-      )
-    )
-    and public.review_access_role(
-      tr.id, tr.user_id, tr.project_id, tr.org_id,
-      p_user_id, p_user_email
-    ) is not null
-  order by tr.created_at desc, tr.id asc
-  limit greatest(coalesce(p_limit, 1000), 1)
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
+
 
 create table if not exists public.tabular_review_chats (
   id uuid primary key default gen_random_uuid(),
@@ -3940,156 +3472,21 @@ as $$
 $$;
 
 drop function if exists public.get_project_filter_options(text, text);
-create or replace function public.get_project_filter_options(
-  p_user_id text,
-  p_user_email text default null,
-  p_workspace text default null
-)
-returns table (practices text[], owners jsonb)
-language sql
-stable
-as $$
-  with visible_projects as (
-    select p.user_id, nullif(trim(p.practice), '') as practice
-    from public.projects p
-    where public.project_access_role(
-      p.id, p.user_id, p.org_id, p_user_id, p_user_email
-    ) is not null
-      and public.workspace_matches(p_workspace, p.org_id)
-  ),
-  distinct_owners as (
-    -- NULL is not an owner. A project whose creator's account was deleted
-    -- carries user_id = NULL (on delete set null), and emitting it here put
-    -- an option with value null in the owner dropdown -- selecting which made
-    -- `p_owner_user_id is null or ...` true for EVERY row, so the filter
-    -- silently turned itself off instead of filtering.
-    select distinct vp.user_id
-    from visible_projects vp
-    where vp.user_id is not null
-  ),
-  owner_options as (
-    select
-      o.user_id,
-      case
-        when o.user_id::text = p_user_id then 'Me'
-        else coalesce(
-          nullif(trim(up.display_name), ''),
-          nullif(trim(up.email), ''),
-          'Shared'
-        )
-      end as label
-    from distinct_owners o
-    left join public.user_profiles up
-      on up.user_id::text = o.user_id::text
-  )
-  select
-    coalesce(
-      (select array_agg(distinct practice order by practice)
-       from visible_projects
-       where practice is not null),
-      array[]::text[]
-    ) as practices,
-    coalesce(
-      (select jsonb_agg(
-          jsonb_build_object('value', user_id, 'label', label)
-          order by label, user_id
-       ) from owner_options),
-      '[]'::jsonb
-    ) as owners;
-$$;
 
-drop function if exists public.get_workflow_filter_options(text, text, text, text);
-create or replace function public.get_workflow_filter_options(
-  p_user_id text,
-  p_user_email text default null,
-  p_type text default null,
-  p_scope text default 'all',
-  p_workspace text default null
-)
-returns table (
-  practices text[],
-  languages text[],
-  jurisdictions text[]
-)
-language sql
-stable
-as $$
-  with owned as (
-    select w.practice, w.language, w.jurisdictions, 'owned'::text as source
-    from public.workflows w
-    where w.user_id::text = p_user_id
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-  ),
-  shared as (
-    select w.practice, w.language, w.jurisdictions, 'shared'::text as source
-    from public.workflow_shares ws
-    join public.workflows w on w.id = ws.workflow_id
-    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
-      and w.org_id is null
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-  ),
-  org_shared as (
-    -- Same org-membership arm as get_workflows_overview, including the
-    -- workflow_shares NOT EXISTS dedup, so a row visible via both routes
-    -- contributes its options exactly once. Tagged 'shared' to match the
-    -- overview's scope bucketing.
-    select w.practice, w.language, w.jurisdictions, 'shared'::text as source
-    from public.workflows w
-    where w.org_id is not null
-      and (w.user_id is null or w.user_id::text <> p_user_id)
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-  ),
-  visible as (
-    select * from owned
-    union all
-    select * from shared
-    union all
-    select * from org_shared
-  ),
-  scoped as (
-    select * from visible
-    where coalesce(p_scope, 'all') = 'all' or source = p_scope
-  )
-  select
-    coalesce(
-      array_agg(distinct nullif(trim(practice), '') order by nullif(trim(practice), ''))
-        filter (where nullif(trim(practice), '') is not null),
-      array[]::text[]
-    ) as practices,
-    coalesce(
-      array_agg(distinct nullif(trim(language), '') order by nullif(trim(language), ''))
-        filter (where nullif(trim(language), '') is not null),
-      array[]::text[]
-    ) as languages,
-    coalesce(
-      (select array_agg(distinct jurisdiction order by jurisdiction)
-       from scoped s
-       cross join lateral unnest(coalesce(s.jurisdictions, array[]::text[])) jurisdiction
-       where nullif(trim(jurisdiction), '') is not null),
-      array[]::text[]
-    ) as jurisdictions
-  from scoped;
-$$;
+
+drop function if exists public.get_skill_filter_options(text, text, text, text);
+
 
 create index if not exists document_versions_filename_trgm_idx
   on public.document_versions using gin (lower(filename) gin_trgm_ops)
   where deleted_at is null;
 
 -- ---------------------------------------------------------------------------
--- Paginated project/workflow overviews and collection summary helpers
+-- Paginated project/skill overviews and collection summary helpers
 -- ---------------------------------------------------------------------------
 
 -- Server-side pagination for the Projects overview page (/projects) and the
--- Workflows list page (/workflows), added the same day and combined into one
+-- Skills list page (/skills), added the same day and combined into one
 -- migration. Both mirror the pattern already built for Tabular Reviews in
 -- 20260726_01_tabular_reviews_pagination.sql /
 -- 20260727_01_tabular_review_ids_overview.sql.
@@ -4116,167 +3513,7 @@ create index if not exists projects_updated_at_idx
   on public.projects(updated_at desc, id);
 
 drop function if exists public.get_projects_overview(text, text, text, integer, integer, text, text, text, text, text);
-create or replace function public.get_projects_overview(
-  p_user_id text,
-  p_user_email text,
-  p_scope text,
-  p_limit integer,
-  p_offset integer,
-  p_search_term text,
-  p_sort_key text,
-  p_sort_direction text,
-  p_practice text,
-  p_owner_user_id text,
-  p_workspace text default null
-)
-returns table (
-  id uuid,
-  user_id text,
-  org_id uuid,
-  access_scope text,
-  organization_name text,
-  name text,
-  cm_number text,
-  practice text,
-  created_at timestamptz,
-  updated_at timestamptz,
-  is_owner boolean,
-  owner_display_name text,
-  owner_email text,
-  access_role text,
-  document_count integer,
-  chat_count integer,
-  review_count integer
-)
-language sql
-stable
-as $$
-  with visible_projects as (
-    select p.*
-    from public.projects p
-    where public.project_access_role(
-        p.id, p.user_id, p.org_id, p_user_id, p_user_email
-      ) is not null
-      and public.workspace_matches(p_workspace, p.org_id)
-      and (
-        coalesce(p_scope, 'all') = 'all'
-        or (p_scope = 'mine' and p.user_id::text = p_user_id)
-        or (p_scope = 'shared' and (p.user_id is null or p.user_id::text <> p_user_id))
-        or (
-          p_scope = 'collaborative'
-          and (
-            p.user_id is null
-            or p.user_id::text <> p_user_id
-            or public.project_access_scope(p.id, p.org_id, p.visibility) <> 'private'
-          )
-        )
-        or (
-          p_scope = 'private'
-          and p.user_id::text = p_user_id
-          and public.project_access_scope(p.id, p.org_id, p.visibility) = 'private'
-        )
-        -- The Public and Private tabs: public is open to the whole
-        -- organization; everything else, shared with individuals or not, is
-        -- private.
-        or (
-          p_scope = 'public'
-          and public.project_access_scope(p.id, p.org_id, p.visibility) = 'organization'
-        )
-        or (
-          p_scope = 'nonpublic'
-          and public.project_access_scope(p.id, p.org_id, p.visibility) <> 'organization'
-        )
-      )
-      and (
-        p_search_term is null
-        or p_search_term = ''
-        or lower(coalesce(p.name, '')) like
-          '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-          escape '\'
-        or lower(coalesce(p.cm_number, '')) like
-          '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-          escape '\'
-        or lower(coalesce(p.practice, '')) like
-          '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-          escape '\'
-      )
-      and (p_practice is null or p.practice = p_practice)
-      and (p_owner_user_id is null or p.user_id::text = p_owner_user_id)
-  ),
-  document_counts as (
-    select d.project_id, count(*)::integer as document_count
-    from public.documents d
-    where d.project_id in (select vp.id from visible_projects vp)
-    group by d.project_id
-  ),
-  chat_counts as (
-    select c.project_id, count(*)::integer as chat_count
-    from public.chats c
-    where c.project_id in (select vp.id from visible_projects vp)
-    group by c.project_id
-  ),
-  review_counts as (
-    select tr.project_id, count(*)::integer as review_count
-    from public.tabular_reviews tr
-    where tr.project_id in (select vp.id from visible_projects vp)
-    group by tr.project_id
-  )
-  select
-    vp.id,
-    vp.user_id::text as user_id,
-    vp.org_id,
-    public.project_access_scope(vp.id, vp.org_id, vp.visibility) as access_scope,
-    (
-      select nullif(trim(o.name), '')
-      from public.organizations o
-      where o.id = vp.org_id
-    ) as organization_name,
-    vp.name,
-    vp.cm_number,
-    vp.practice,
-    vp.created_at,
-    vp.updated_at,
-    coalesce(vp.user_id::text = p_user_id, false) as is_owner,
-    nullif(trim(up.display_name), '') as owner_display_name,
-    -- Populated at last. The column has always been declared and always
-    -- returned NULL, so the UI's "ask the project admin" line had no address
-    -- to render and silently collapsed to nothing.
-    up.email as owner_email,
-    public.project_access_role(
-      vp.id, vp.user_id, vp.org_id, p_user_id, p_user_email
-    ) as access_role,
-    coalesce(dc.document_count, 0) as document_count,
-    coalesce(cc.chat_count, 0) as chat_count,
-    coalesce(rc.review_count, 0) as review_count
-  from visible_projects vp
-  left join public.user_profiles up
-    on up.user_id::text = vp.user_id::text
-  left join document_counts dc
-    on dc.project_id = vp.id
-  left join chat_counts cc
-    on cc.project_id = vp.id
-  left join review_counts rc
-    on rc.project_id = vp.id
-  order by
-    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vp.name, '')) else null end asc,
-    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vp.name, '')) else null end desc,
-    case when p_sort_key = 'cm' and p_sort_direction = 'asc' then lower(coalesce(vp.cm_number, '')) else null end asc,
-    case when p_sort_key = 'cm' and p_sort_direction = 'desc' then lower(coalesce(vp.cm_number, '')) else null end desc,
-    case when p_sort_key = 'files' and p_sort_direction = 'asc' then coalesce(dc.document_count, 0) else null end asc,
-    case when p_sort_key = 'files' and p_sort_direction = 'desc' then coalesce(dc.document_count, 0) else null end desc,
-    case when p_sort_key = 'chats' and p_sort_direction = 'asc' then coalesce(cc.chat_count, 0) else null end asc,
-    case when p_sort_key = 'chats' and p_sort_direction = 'desc' then coalesce(cc.chat_count, 0) else null end desc,
-    case when p_sort_key = 'reviews' and p_sort_direction = 'asc' then coalesce(rc.review_count, 0) else null end asc,
-    case when p_sort_key = 'reviews' and p_sort_direction = 'desc' then coalesce(rc.review_count, 0) else null end desc,
-    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vp.created_at else null end asc,
-    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vp.created_at else null end desc,
-    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then vp.updated_at else null end asc,
-    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then vp.updated_at else null end desc,
-    vp.created_at desc,
-    vp.id asc
-  limit greatest(coalesce(p_limit, 20), 1)
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
+
 
 -- Lightweight companion for bulk "select all matching" actions — id + owning
 -- user only, no count joins. Duplicates visible_projects' predicate rather
@@ -4289,414 +3526,48 @@ $$;
 -- row cap on every RPC response and truncates silently rather than erroring;
 -- backend/src/routes/projects.ts pages through this on the caller's behalf.
 drop function if exists public.get_project_ids_overview(text, text, text, text, text, text, integer, integer);
-create or replace function public.get_project_ids_overview(
-  p_user_id text,
-  p_user_email text,
-  p_scope text,
-  p_search_term text,
-  p_practice text,
-  p_owner_user_id text,
-  p_limit integer,
-  p_offset integer,
-  p_workspace text default null
-)
-returns table (
-  id uuid,
-  user_id text
-)
-language sql
-stable
-as $$
-  select p.id, p.user_id::text as user_id
-  from public.projects p
-  where public.project_access_role(
-      p.id, p.user_id, p.org_id, p_user_id, p_user_email
-    ) is not null
-    and public.workspace_matches(p_workspace, p.org_id)
-    and (
-      coalesce(p_scope, 'all') = 'all'
-      or (p_scope = 'mine' and p.user_id::text = p_user_id)
-      or (p_scope = 'shared' and (p.user_id is null or p.user_id::text <> p_user_id))
-      or (
-        p_scope = 'collaborative'
-        and (
-          p.user_id is null
-          or p.user_id::text <> p_user_id
-          or public.project_access_scope(p.id, p.org_id, p.visibility) <> 'private'
-        )
-      )
-      or (
-        p_scope = 'private'
-        and p.user_id::text = p_user_id
-        and public.project_access_scope(p.id, p.org_id, p.visibility) = 'private'
-      )
-      -- The Public and Private tabs: public is open to the whole
-      -- organization; everything else, shared with individuals or not, is
-      -- private.
-      or (
-        p_scope = 'public'
-        and public.project_access_scope(p.id, p.org_id, p.visibility) = 'organization'
-      )
-      or (
-        p_scope = 'nonpublic'
-        and public.project_access_scope(p.id, p.org_id, p.visibility) <> 'organization'
-      )
-    )
-    and (
-      p_search_term is null
-      or p_search_term = ''
-      or lower(coalesce(p.name, '')) like
-        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-        escape '\'
-      or lower(coalesce(p.cm_number, '')) like
-        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-        escape '\'
-      or lower(coalesce(p.practice, '')) like
-        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-        escape '\'
-    )
-    and (p_practice is null or p.practice = p_practice)
-    and (p_owner_user_id is null or p.user_id::text = p_owner_user_id)
-  order by p.created_at desc, p.id asc
-  limit greatest(coalesce(p_limit, 1000), 1)
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
+
 
 -- ============================================================================
--- Workflows overview pagination
+-- Skills overview pagination
 -- ============================================================================
--- Mirrors the Projects pagination above. Catalog workflows live in the shared
--- mike_workflows table and have no user-data growth. They are deliberately
+-- Mirrors the Projects pagination above. Catalog skills live in the shared
+-- mike_skills table and have no user-data growth. They are deliberately
 -- NOT part of this RPC. This migration only
--- paginates the one part of /workflows with real growth: a user's owned +
--- shared workflows. Every other caller of GET /workflows (the workflow picker
+-- paginates the one part of /skills with real growth: a user's owned +
+-- shared skills. Every other caller of GET /skills (the skill picker
 -- modal, the chat slash-menu picker) keeps hitting that exact unpaginated
 -- path, since the route only takes the new paginated branch when a
 -- pagination-related query param is present.
 
-create index if not exists workflows_title_trgm_idx
-  on public.workflows using gin (lower(title) gin_trgm_ops);
+create index if not exists skills_title_trgm_idx
+  on public.skills using gin (lower(title) gin_trgm_ops);
 
-create index if not exists workflows_jurisdictions_gin_idx
-  on public.workflows using gin (jurisdictions);
+create index if not exists skills_jurisdictions_gin_idx
+  on public.skills using gin (jurisdictions);
 
 -- "owned" and "shared" retain the original source grouping, while "private"
 -- and "collaborative" filter by access model. Collaborative includes direct
 -- grants and organization access, including resources created by the caller.
--- This RPC never includes system workflows.
-drop function if exists public.get_workflows_overview(text, text, text, text, integer, integer, text, text, text, text, text, text);
-create or replace function public.get_workflows_overview(
-  p_user_id text,
-  p_user_email text,
-  p_type text,
-  p_scope text,
-  p_limit integer,
-  p_offset integer,
-  p_search_term text,
-  p_sort_key text,
-  p_sort_direction text,
-  p_practice text,
-  p_language text,
-  p_jurisdiction text,
-  p_workspace text default null
-)
-returns table (
-  id uuid,
-  user_id text,
-  org_id uuid,
-  access_scope text,
-  organization_name text,
-  title text,
-  type text,
-  prompt_md text,
-  columns_config jsonb,
-  language text,
-  practice text,
-  jurisdictions text[],
-  is_system boolean,
-  created_at timestamptz,
-  allow_edit boolean,
-  is_owner boolean,
-  shared_by_name text
-)
-language sql
-stable
-as $$
-  with owned as (
-    select
-      w.id, w.user_id::text as user_id, w.org_id,
-      public.workflow_access_scope(w.id, w.org_id, w.visibility) as access_scope,
-      (
-        select nullif(trim(o.name), '')
-        from public.organizations o
-        where o.id = w.org_id
-      ) as organization_name,
-      w.title, w.type, w.prompt_md,
-      w.columns_config, w.language, w.practice, w.jurisdictions,
-      false as is_system, w.created_at,
-      true as allow_edit, true as is_owner, null::text as shared_by_name,
-      0 as sort_bucket
-    from public.workflows w
-    where w.user_id::text = p_user_id
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-  ),
-  shared as (
-    select
-      w.id, w.user_id::text as user_id, w.org_id,
-      'shared'::text as access_scope, null::text as organization_name,
-      w.title, w.type, w.prompt_md,
-      w.columns_config, w.language, w.practice, w.jurisdictions,
-      false as is_system, w.created_at,
-      (ws.role in ('owner', 'editor')) as allow_edit,
-      (ws.role = 'owner') as is_owner,
-      nullif(trim(up.display_name), '') as shared_by_name,
-      1 as sort_bucket
-    from public.workflow_shares ws
-    join public.workflows w
-      on w.id = ws.workflow_id
-    left join public.user_profiles up
-      on up.user_id::text = ws.shared_by_user_id::text
-    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
-      and w.org_id is null
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-  ),
-  org_shared as (
-    -- Workflows in an org the caller belongs to. Admins default to Owner and
-    -- Members default to Editor; per-workflow overrides may narrow either.
-    -- Mirrors resolveWorkflowAccess in routes/workflows.ts and the legacy
-    -- 3-argument overload. Under the scope filter these rows count as
-    -- "shared" — shared-with-me and shared-via-my-org are one bucket from
-    -- the caller's point of view.
-    select
-      w.id, w.user_id::text as user_id, w.org_id,
-      public.workflow_access_scope(w.id, w.org_id, w.visibility) as access_scope,
-      (
-        select nullif(trim(o.name), '')
-        from public.organizations o
-        where o.id = w.org_id
-      ) as organization_name,
-      w.title, w.type, w.prompt_md,
-      w.columns_config, w.language, w.practice, w.jurisdictions,
-      false as is_system, w.created_at,
-      (public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) in ('owner', 'editor')) as allow_edit,
-      (public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) = 'owner') as is_owner,
-      nullif(trim(up.display_name), '') as shared_by_name,
-      2 as sort_bucket
-    from public.workflows w
-    left join public.user_profiles up
-      on up.user_id::text = w.user_id::text
-    where w.org_id is not null
-      and (w.user_id is null or w.user_id::text <> p_user_id)
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-  ),
-  visible_workflows as (
-    select * from owned
-    union all
-    select * from shared
-    union all
-    select * from org_shared
-  )
-  select
-    vw.id, vw.user_id, vw.org_id, vw.access_scope, vw.organization_name,
-    vw.title, vw.type, vw.prompt_md, vw.columns_config,
-    vw.language, vw.practice, vw.jurisdictions, vw.is_system, vw.created_at,
-    vw.allow_edit, vw.is_owner, vw.shared_by_name
-  from visible_workflows vw
-  where (
-      coalesce(p_scope, 'all') = 'all'
-      or (p_scope = 'owned' and vw.sort_bucket = 0)
-      or (p_scope = 'shared' and vw.sort_bucket in (1, 2))
-      or (p_scope = 'private' and vw.access_scope = 'private')
-      or (
-        p_scope = 'collaborative'
-        and vw.access_scope in ('shared', 'organization')
-      )
-      or (p_scope = 'public' and vw.access_scope = 'organization')
-      or (p_scope = 'nonpublic' and vw.access_scope <> 'organization')
-    )
-    and (
-      p_search_term is null
-      or p_search_term = ''
-      or lower(vw.title) like
-        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-        escape '\'
-    )
-    and (p_practice is null or vw.practice = p_practice)
-    and (p_language is null or vw.language = p_language)
-    and (p_jurisdiction is null or vw.jurisdictions @> array[p_jurisdiction])
-  order by
-    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vw.title, '')) else null end asc,
-    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vw.title, '')) else null end desc,
-    case when p_sort_key = 'type' and p_sort_direction = 'asc' then vw.type else null end asc,
-    case when p_sort_key = 'type' and p_sort_direction = 'desc' then vw.type else null end desc,
-    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vw.created_at else null end asc,
-    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vw.created_at else null end desc,
-    vw.sort_bucket asc,
-    vw.created_at desc,
-    vw.id asc
-  limit greatest(coalesce(p_limit, 20), 1)
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
+-- This RPC never includes system skills.
+drop function if exists public.get_skills_overview(text, text, text, text, integer, integer, text, text, text, text, text, text);
+
 
 -- Lightweight companion for bulk "select all matching" actions (owned
--- workflows only — see the route/hook layer; shared workflows are excluded
+-- skills only — see the route/hook layer; shared skills are excluded
 -- from bulk-delete eligibility since only the owner can delete, and system
--- workflows never need this since all 37 are always already in memory).
+-- skills never need this since all 37 are always already in memory).
 -- Duplicates the owned predicate directly rather than delegating to
--- get_workflows_overview, same rationale as get_project_ids_overview: no
+-- get_skills_overview, same rationale as get_project_ids_overview: no
 -- need for the shared-by-name join when the caller only wants ids.
-drop function if exists public.get_workflow_ids_overview(text, text, text, text, text, text, text, text, integer, integer);
-create or replace function public.get_workflow_ids_overview(
-  p_user_id text,
-  p_user_email text,
-  p_type text,
-  p_scope text,
-  p_search_term text,
-  p_practice text,
-  p_language text,
-  p_jurisdiction text,
-  p_limit integer,
-  p_offset integer,
-  p_workspace text default null
-)
-returns table (
-  id uuid,
-  user_id text
-)
-language sql
-stable
-as $$
-  with owned as (
-    select
-      w.id, w.user_id::text as user_id,
-      public.workflow_access_scope(w.id, w.org_id, w.visibility) as access_scope,
-      w.title, w.practice, w.language, w.jurisdictions,
-      w.created_at, 0 as sort_bucket
-    from public.workflows w
-    where w.user_id::text = p_user_id
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-  ),
-  shared as (
-    select
-      w.id, w.user_id::text as user_id, 'shared'::text as access_scope,
-      w.title, w.practice, w.language, w.jurisdictions,
-      w.created_at, 1 as sort_bucket
-    from public.workflow_shares ws
-    join public.workflows w
-      on w.id = ws.workflow_id
-    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
-      and w.org_id is null
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-  ),
-  org_shared as (
-    -- Same org-membership arm as get_workflows_overview: the ids RPC must
-    -- compute the same visible set, or "select all matching" silently
-    -- omits org-shared rows the list view shows.
-    select
-      w.id, w.user_id::text as user_id, public.workflow_access_scope(w.id, w.org_id, w.visibility) as access_scope,
-      w.title, w.practice, w.language, w.jurisdictions,
-      w.created_at, 2 as sort_bucket
-    from public.workflows w
-    where w.org_id is not null
-      and (w.user_id is null or w.user_id::text <> p_user_id)
-      and (p_type is null or w.type = p_type)
-      and public.workspace_matches(p_workspace, w.org_id)
-      and public.workflow_access_role(
-        w.id, w.user_id, w.org_id, p_user_id, p_user_email
-      ) is not null
-  ),
-  visible_workflows as (
-    select * from owned
-    union all
-    select * from shared
-    union all
-    select * from org_shared
-  )
-  select vw.id, vw.user_id
-  from visible_workflows vw
-  where (
-      coalesce(p_scope, 'all') = 'all'
-      or (p_scope = 'owned' and vw.sort_bucket = 0)
-      or (p_scope = 'shared' and vw.sort_bucket in (1, 2))
-      or (p_scope = 'private' and vw.access_scope = 'private')
-      or (
-        p_scope = 'collaborative'
-        and vw.access_scope in ('shared', 'organization')
-      )
-      or (p_scope = 'public' and vw.access_scope = 'organization')
-      or (p_scope = 'nonpublic' and vw.access_scope <> 'organization')
-    )
-    and (
-      p_search_term is null
-      or p_search_term = ''
-      or lower(vw.title) like
-        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
-        escape '\'
-    )
-    and (p_practice is null or vw.practice = p_practice)
-    and (p_language is null or vw.language = p_language)
-    and (p_jurisdiction is null or vw.jurisdictions @> array[p_jurisdiction])
-  order by vw.sort_bucket asc, vw.created_at desc, vw.id asc
-  limit greatest(coalesce(p_limit, 1000), 1)
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
+drop function if exists public.get_skill_ids_overview(text, text, text, text, text, text, text, text, integer, integer);
+
 
 -- Lightweight sidebar project feed. The Projects overview RPC intentionally
 -- computes file/chat/review counts for table sorting; the sidebar needs none
 -- of those aggregates.
 drop function if exists public.get_project_summaries(text, text, integer, integer);
-create or replace function public.get_project_summaries(
-  p_user_id text,
-  p_user_email text,
-  p_limit integer,
-  p_offset integer,
-  p_workspace text default null
-)
-returns table (
-  id uuid,
-  user_id text,
-  name text,
-  created_at timestamptz,
-  updated_at timestamptz,
-  is_owner boolean
-)
-language sql
-stable
-as $$
-  select
-    p.id,
-    p.user_id::text as user_id,
-    p.name,
-    p.created_at,
-    p.updated_at,
-    coalesce(p.user_id::text = p_user_id, false) as is_owner
-  from public.projects p
-  where public.project_access_role(
-    p.id, p.user_id, p.org_id, p_user_id, p_user_email
-  ) is not null
-    and public.workspace_matches(p_workspace, p.org_id)
-  order by p.updated_at desc, p.created_at desc, p.id asc
-  limit greatest(coalesce(p_limit, 11), 1)
-  offset greatest(coalesce(p_offset, 0), 0);
-$$;
+
 
 -- ID-only Library query for select-all and bulk actions. This mirrors the
 -- flat Library search predicate without returning document/version payloads.
@@ -5073,7 +3944,7 @@ begin
   end if;
 
   -- Namespace the advisory key: hashtextextended(user_id, 0) with no prefix is
-  -- already taken by install_missing_default_workflows, and an un-namespaced
+  -- already taken by install_missing_default_skills, and an un-namespaced
   -- key silently serializes unrelated features against each other (see the
   -- advisory-lock registry comment at the top of schema.sql).
   perform pg_advisory_xact_lock(
@@ -5101,7 +3972,7 @@ begin
   if target_purpose in (
     'document_version_create',
     'document_version_replace',
-    'workflow_reference_replace'
+    'skill_reference_replace'
   ) and exists (
     select 1
     from public.upload_sessions
@@ -5113,8 +3984,8 @@ begin
         or (target_purpose = 'document_version_replace'
           and destination ->> 'document_id' = target_destination ->> 'document_id'
           and destination ->> 'version_id' = target_destination ->> 'version_id')
-        or (target_purpose = 'workflow_reference_replace'
-          and destination ->> 'workflow_id' = target_destination ->> 'workflow_id'
+        or (target_purpose = 'skill_reference_replace'
+          and destination ->> 'skill_id' = target_destination ->> 'skill_id'
           and destination ->> 'reference_id' = target_destination ->> 'reference_id')
       )
       and status in ('pending_upload', 'verifying', 'uploaded', 'processing')
@@ -5393,6 +4264,7 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
+  capped_user_ids uuid[];
   candidate_ids uuid[];
   candidate record;
   active_user_jobs integer;
@@ -5406,6 +4278,23 @@ begin
     raise exception using errcode = '22023', message = 'invalid_upload_worker_claim';
   end if;
 
+  -- Users already at the running cap cannot be given another job now, so
+  -- their jobs stay out of the candidate window: the window holds only work
+  -- a worker may claim, and one user's queue cannot hold up everyone
+  -- else's. Live leases are few (about one per worker), so this counts them
+  -- once per user, not once per ready job. It is only a filter: the loop
+  -- below still decides the cap under the per-user lock.
+  select coalesce(array_agg(user_id), '{}')
+    into capped_user_ids
+  from (
+    select user_id
+    from public.upload_processing_jobs
+    where status = 'running'
+      and locked_at > now() - make_interval(secs => target_lease_seconds)
+    group by user_id
+    having count(*) >= target_max_running_per_user
+  ) as capped;
+
   -- Bound the candidate set BEFORE the per-row fairness work. The lateral
   -- running-count below sits under a sort, so without this cap every ready
   -- job pays a count on every poll of every worker even when nothing is
@@ -5417,6 +4306,7 @@ begin
     select id
     from public.upload_processing_jobs
     where attempts < 3
+      and user_id <> all(capped_user_ids)
       and ((
         status = 'queued'
         and available_at <= now()
@@ -5660,7 +4550,7 @@ create table if not exists public.playbook_shares (
   created_at timestamptz not null default now(),
   constraint playbook_shares_playbook_email_unique
     unique (playbook_id, shared_with_email),
-  -- Canonical case, like workflow_shares: the unique constraint and the
+  -- Canonical case, like skill_shares: the unique constraint and the
   -- access lookup must agree on who a recipient is.
   constraint playbook_shares_email_lowercase
     check (shared_with_email = lower(shared_with_email))
@@ -6480,9 +5370,9 @@ as $$
 $$;
 
 -- The workspace a conversation's own-memory belongs to: the team
--- organization of a chat started on its own there, otherwise null —
--- Personal. A chat in a project, a Word chat and a tabular review chat are
--- never a workspace's: what they may learn is decided by
+-- organization of a chat started on its own there, or of a Word chat started
+-- there, otherwise null — Personal. A chat in a project and a tabular review
+-- chat are never a workspace's: what they may learn is decided by
 -- memory_source_allows_app_memory.
 create or replace function public.memory_source_org_id(
   p_surface text,
@@ -6494,13 +5384,21 @@ stable
 security definer
 set search_path = public, pg_temp
 as $$
-  select case when p_surface = 'chat' then (
-    select chat.org_id
-    from public.chats chat
-    where chat.id = p_conversation_id
-      and chat.project_id is null
-      and public.org_is_team(chat.org_id)
-  ) end;
+  select case
+    when p_surface = 'chat' then (
+      select chat.org_id
+      from public.chats chat
+      where chat.id = p_conversation_id
+        and chat.project_id is null
+        and public.org_is_team(chat.org_id)
+    )
+    when p_surface = 'word' then (
+      select chat.org_id
+      from public.word_chats chat
+      where chat.id = p_conversation_id
+        and public.org_is_team(chat.org_id)
+    )
+  end;
 $$;
 
 -- A person's memory file for one workspace, created if it is not there.
@@ -6599,8 +5497,25 @@ as $$
   -- to its author too, and learns into that author's memory FOR THAT
   -- WORKSPACE (memory_source_org_id says which). A chat in an organization's
   -- project is the project's, and never learns into anybody's own memory.
+  -- A Word chat is never shared and never in a project: it is a standalone
+  -- chat that only its author, while still a member, can reach.
   select case
-    when p_surface = 'word' then p_project_id is null
+    when p_surface = 'word' then
+      p_project_id is null
+      and exists (
+        select 1
+        from public.word_chats chat
+        where chat.id = p_conversation_id
+          and chat.user_id = p_actor_user_id
+          and (
+            not public.org_is_team(chat.org_id)
+            or exists (
+              select 1 from public.org_members member
+              where member.org_id = chat.org_id
+                and member.user_id = p_actor_user_id
+            )
+          )
+      )
     when p_surface = 'chat' then
       exists (
         select 1
@@ -6904,6 +5819,54 @@ begin
     p_updated_by;
 end;
 $$;
+
+-- Migration date: 2026-11-01
+-- Batch form of wipe_memory_file for erasure loops (account and
+-- organization deletion), one round trip instead of one per file. Each id
+-- is wiped by wipe_memory_file itself, so locking, epoch/revision fencing,
+-- validation and errors are identical; ids are taken once each, in id
+-- order, so concurrent batches lock rows in the same order. The whole batch
+-- is one transaction: a missing id (memory_file_not_found, P0002) or an
+-- invalid source (22023) rolls back every wipe in it.
+create or replace function public.wipe_memory_files(
+  p_ids uuid[],
+  p_enabled boolean,
+  p_updated_by uuid default null,
+  p_source text default 'wipe'
+)
+returns table(
+  memory_file_id uuid,
+  new_epoch bigint,
+  new_revision bigint,
+  effective_enabled boolean,
+  mutation_at timestamptz,
+  mutation_by uuid
+)
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  file_id uuid;
+begin
+  if p_source is null or p_source not in ('wipe', 'settings') then
+    raise exception using errcode = '22023', message = 'invalid_memory_source';
+  end if;
+  for file_id in
+    select distinct requested.id from unnest(coalesce(p_ids, '{}'::uuid[])) requested(id)
+    order by requested.id
+  loop
+    return query
+      select file_id, wiped.new_epoch, wiped.new_revision, wiped.effective_enabled,
+        wiped.mutation_at, wiped.mutation_by
+      from public.wipe_memory_file(file_id, p_enabled, p_updated_by, p_source) wiped;
+  end loop;
+end;
+$$;
+revoke all on function public.wipe_memory_files(uuid[], boolean, uuid, text)
+  from public, anon, authenticated;
+grant execute on function public.wipe_memory_files(uuid[], boolean, uuid, text)
+  to service_role;
 
 -- Settings' "Delete all memory" clears one workspace. With p_org_id null that
 -- is Personal: the person's Personal memory and the memories of the private
@@ -7548,9 +6511,9 @@ begin
     when 'tabular_review_access_grants' then
       select (tr.project_id is not null or tr.archived_at is not null) into invalid_scope
       from public.tabular_reviews tr where tr.id = new.tabular_review_id for update;
-    when 'workflow_shares' then
+    when 'skill_shares' then
       select (w.org_id is not null or w.archived_at is not null) into invalid_scope
-      from public.workflows w where w.id = new.workflow_id for update;
+      from public.skills w where w.id = new.skill_id for update;
     else
       raise exception 'Unsupported direct access table';
   end case;
@@ -7571,8 +6534,8 @@ create trigger chat_access_grants_scope_guard before insert or update
 create trigger tabular_review_access_grants_scope_guard before insert or update
   on public.tabular_review_access_grants for each row
   execute procedure public.validate_direct_access_scope();
-create trigger workflow_shares_scope_guard before insert or update
-  on public.workflow_shares for each row
+create trigger skill_shares_scope_guard before insert or update
+  on public.skill_shares for each row
   execute procedure public.validate_direct_access_scope();
 
 create or replace function public.validate_org_access_override()
@@ -7591,10 +6554,10 @@ begin
       select p.org_id, p.user_id, p.visibility, p.archived_at
         into resource_org_id, resource_creator_id, resource_visibility, archived
       from public.projects p where p.id = new.project_id for update;
-    when 'workflow_org_access_overrides' then
+    when 'skill_org_access_overrides' then
       select w.org_id, w.user_id, w.visibility, w.archived_at
         into resource_org_id, resource_creator_id, resource_visibility, archived
-      from public.workflows w where w.id = new.workflow_id for update;
+      from public.skills w where w.id = new.skill_id for update;
     when 'playbook_org_access_overrides' then
       -- Playbooks are never archived.
       select b.org_id, b.user_id, b.visibility, null::timestamptz
@@ -7637,8 +6600,8 @@ $$;
 create trigger project_org_access_overrides_guard before insert or update
   on public.project_org_access_overrides for each row
   execute procedure public.validate_org_access_override();
-create trigger workflow_org_access_overrides_guard before insert or update
-  on public.workflow_org_access_overrides for each row
+create trigger skill_org_access_overrides_guard before insert or update
+  on public.skill_org_access_overrides for each row
   execute procedure public.validate_org_access_override();
 create trigger playbook_org_access_overrides_guard before insert or update
   on public.playbook_org_access_overrides for each row
@@ -7661,10 +6624,10 @@ begin
     using public.projects p
     where o.org_id = new.org_id and o.user_id = new.user_id
       and p.id = o.project_id and p.visibility = 'organization';
-    delete from public.workflow_org_access_overrides o
-    using public.workflows w
+    delete from public.skill_org_access_overrides o
+    using public.skills w
     where o.org_id = new.org_id and o.user_id = new.user_id
-      and w.id = o.workflow_id and w.visibility = 'organization';
+      and w.id = o.skill_id and w.visibility = 'organization';
     delete from public.playbook_org_access_overrides o
     using public.playbooks b
     where o.org_id = new.org_id and o.user_id = new.user_id
@@ -7690,7 +6653,7 @@ create trigger org_members_cleanup_admin_overrides
 create table if not exists public.org_departure_archives (
   id uuid primary key default gen_random_uuid(),
   org_id uuid not null references public.organizations(id) on delete cascade,
-  kind text not null check (kind in ('project','workflow','chat','tabular_review','document')),
+  kind text not null check (kind in ('project','skill','chat','tabular_review','document')),
   item_id uuid not null,
   former_user_id uuid references auth.users(id) on delete set null,
   title text not null,
@@ -7739,7 +6702,7 @@ returns table(document_id uuid) language sql stable set search_path = public as 
         or exists(select 1 from public.tabular_review_rows row where row.review_id=r.id and row.document_id=d.id)
         or exists(select 1 from public.tabular_review_rows row join public.tabular_review_row_sources source on source.row_id=row.id
           where row.review_id=r.id and source.document_id=d.id)))))
-    or (p_kind='workflow' and d.workflow_id=p_item_id)
+    or (p_kind='skill' and d.skill_id=p_item_id)
     or (p_kind='chat' and exists (
       select 1 from public.chat_messages m where m.chat_id=p_item_id
         and m.files @> jsonb_build_array(jsonb_build_object('document_id',d.id::text))))
@@ -7749,7 +6712,6 @@ returns table(document_id uuid) language sql stable set search_path = public as 
       or exists (select 1 from public.tabular_review_row_sources s join public.tabular_review_rows r on r.id=s.row_id
         where r.review_id=p_item_id and s.document_id=d.id)));
 $$;
-
 
 create or replace function public.org_members_departure_items(p_org_id uuid,p_user_ids uuid[])
 returns table(kind text,item_id uuid,title text,disposition text)
@@ -7764,14 +6726,14 @@ select 'project'::text kind,item.id item_id,
     and not exists (select 1 from public.org_members m where m.org_id=p_org_id and m.user_id=item.user_id and not(m.user_id=any(p_user_ids)))
     and not exists (select 1 from public.project_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.project_id=item.id and g.role='owner' and not (holder.user_id = any(p_user_ids)))
  union all
-select 'workflow'::text kind,item.id item_id,
+select 'skill'::text kind,item.id item_id,
     case when item.visibility='organization' then item.title else null::text end title,
-    case when (item.visibility='organization' or exists (select 1 from public.workflow_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.workflow_id=item.id and g.role in ('owner','editor','viewer') and not (holder.user_id = any(p_user_ids)))) then 'transfer' else 'archive' end disposition
-  from public.workflows item where item.org_id=p_org_id and item.archived_at is null
+    case when (item.visibility='organization' or exists (select 1 from public.skill_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.skill_id=item.id and g.role in ('owner','editor','viewer') and not (holder.user_id = any(p_user_ids)))) then 'transfer' else 'archive' end disposition
+  from public.skills item where item.org_id=p_org_id and item.archived_at is null
 
-    and (item.user_id=any(p_user_ids) or exists (select 1 from public.workflow_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.workflow_id=item.id and g.role='owner' and holder.user_id = any(p_user_ids)))
+    and (item.user_id=any(p_user_ids) or exists (select 1 from public.skill_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.skill_id=item.id and g.role='owner' and holder.user_id = any(p_user_ids)))
     and not exists (select 1 from public.org_members m where m.org_id=p_org_id and m.user_id=item.user_id and not(m.user_id=any(p_user_ids)))
-    and not exists (select 1 from public.workflow_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.workflow_id=item.id and g.role='owner' and not (holder.user_id = any(p_user_ids)))
+    and not exists (select 1 from public.skill_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.skill_id=item.id and g.role='owner' and not (holder.user_id = any(p_user_ids)))
  union all
 select 'chat'::text kind,item.id item_id,
     null::text title,
@@ -7808,7 +6770,7 @@ select 'tabular_review'::text kind,item.id item_id,
           and (tr.project_id is null or not exists (select 1 from roots r where r.kind='project' and r.item_id=tr.project_id and r.disposition='archive'))
       ) then 'transfer' else 'archive' end disposition
     from public.documents d where d.org_id=p_org_id and d.user_id=any(p_user_ids)
-      and d.project_id is null and d.workflow_id is null and d.archived_at is null
+      and d.project_id is null and d.skill_id is null and d.archived_at is null
   ) select * from roots union all select * from documents;
 $$;
 
@@ -7863,7 +6825,7 @@ begin
     actor:=coalesce(nullif(current_setting('mike.departure_actor',true),'')::uuid,successor);
     -- Sharing writes lock their parent. Lock roots before classifying them.
     perform id from public.projects where org_id=old.org_id order by id for update;
-    perform id from public.workflows where org_id=old.org_id order by id for update;
+    perform id from public.skills where org_id=old.org_id order by id for update;
     perform id from public.chats where org_id=old.org_id order by id for update;
     perform id from public.tabular_reviews where org_id=old.org_id order by id for update;
     perform id from public.documents where org_id=old.org_id order by id for update;
@@ -7876,7 +6838,7 @@ begin
         end if;
         perform public.assign_org_departure_item(old.org_id,item.kind,item.item_id,successor,actor);
       else
-        item_table:=case item.kind when 'project' then 'projects' when 'workflow' then 'workflows'
+        item_table:=case item.kind when 'project' then 'projects' when 'skill' then 'skills'
           when 'chat' then 'chats' when 'tabular_review' then 'tabular_reviews' else 'documents' end;
         if item.kind='document' then
           select coalesce(v.filename,'Untitled document') into item_title from public.documents d
@@ -7904,13 +6866,13 @@ begin
   end if;
   if public.org_is_team(old.org_id) then
     update public.projects set user_id=null where org_id=old.org_id and user_id=old.user_id;
-    update public.workflows set user_id=null where org_id=old.org_id and user_id=old.user_id;
+    update public.skills set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.chats set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.tabular_reviews set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.documents set user_id=null where org_id=old.org_id and user_id=old.user_id;
   end if;
   delete from public.project_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
-  delete from public.workflow_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
+  delete from public.skill_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
   delete from public.chat_access_grants g using public.chats c,public.user_profiles p
     where g.chat_id=c.id and c.org_id=old.org_id and p.user_id=old.user_id and g.email=lower(p.email);
   delete from public.tabular_review_access_grants g using public.tabular_reviews r,public.user_profiles p
@@ -7981,12 +6943,12 @@ begin
     if new.project_id is not null then
       delete from public.tabular_review_access_grants where tabular_review_id = new.id;
     end if;
-  elsif tg_table_name = 'workflows' then
+  elsif tg_table_name = 'skills' then
     if new.org_id is not null then
-      delete from public.workflow_shares where workflow_id = new.id;
+      delete from public.skill_shares where skill_id = new.id;
     end if;
-    delete from public.workflow_org_access_overrides
-    where workflow_id = new.id and org_id is distinct from new.org_id;
+    delete from public.skill_org_access_overrides
+    where skill_id = new.id and org_id is distinct from new.org_id;
   end if;
   return new;
 end;
@@ -7998,8 +6960,32 @@ create trigger chats_cleanup_direct_grants after insert or update of project_id,
   on public.chats for each row execute procedure public.cleanup_inherited_direct_grants();
 create trigger tabular_reviews_cleanup_direct_grants after insert or update of project_id, org_id
   on public.tabular_reviews for each row execute procedure public.cleanup_inherited_direct_grants();
-create trigger workflows_cleanup_direct_grants after insert or update of org_id
-  on public.workflows for each row execute procedure public.cleanup_inherited_direct_grants();
+create trigger skills_cleanup_direct_grants after insert or update of org_id
+  on public.skills for each row execute procedure public.cleanup_inherited_direct_grants();
+
+-- Backend-only tables without an `enable row level security` beside their
+-- definition get it here. No policies exist, so anon and authenticated stay
+-- denied even if a table privilege is granted to them by mistake; service_role
+-- and the table owner bypass RLS.
+alter table public.chat_messages enable row level security;
+alter table public.chats enable row level security;
+alter table public.document_edits enable row level security;
+alter table public.document_versions enable row level security;
+alter table public.documents enable row level security;
+alter table public.hidden_skills enable row level security;
+alter table public.library_folders enable row level security;
+alter table public.mike_skill_assets enable row level security;
+alter table public.mike_skills enable row level security;
+alter table public.project_subfolders enable row level security;
+alter table public.projects enable row level security;
+alter table public.skill_addons enable row level security;
+alter table public.skill_shares enable row level security;
+alter table public.skills enable row level security;
+alter table public.tabular_cells enable row level security;
+alter table public.tabular_review_chat_messages enable row level security;
+alter table public.tabular_review_chats enable row level security;
+alter table public.tabular_reviews enable row level security;
+alter table public.user_profiles enable row level security;
 
 revoke all on public.user_profiles from anon, authenticated;
 revoke all on public.organizations from anon, authenticated;
@@ -8016,14 +7002,14 @@ revoke all on public.upload_sessions from anon, authenticated;
 revoke all on public.upload_session_files from anon, authenticated;
 revoke all on public.upload_processing_jobs from anon, authenticated;
 revoke all on public.document_edits from anon, authenticated;
-revoke all on public.workflows from anon, authenticated;
-revoke all on public.hidden_workflows from anon, authenticated;
-revoke all on public.workflow_shares from anon, authenticated;
-revoke all on public.workflow_org_access_overrides from anon, authenticated;
-revoke all on public.workflow_open_source_submissions from anon, authenticated;
-revoke all on public.mike_workflows from anon, authenticated;
-revoke all on public.mike_workflow_assets from anon, authenticated;
-revoke all on public.workflow_addons from anon, authenticated;
+revoke all on public.skills from anon, authenticated;
+revoke all on public.hidden_skills from anon, authenticated;
+revoke all on public.skill_shares from anon, authenticated;
+revoke all on public.skill_org_access_overrides from anon, authenticated;
+revoke all on public.skill_open_source_submissions from anon, authenticated;
+revoke all on public.mike_skills from anon, authenticated;
+revoke all on public.mike_skill_assets from anon, authenticated;
+revoke all on public.skill_addons from anon, authenticated;
 revoke all on public.chats from anon, authenticated;
 revoke all on public.chat_access_grants from anon, authenticated;
 revoke all on public.chat_messages from anon, authenticated;
@@ -8065,11 +7051,11 @@ revoke all on public.memory_consolidation_states from anon, authenticated;
 revoke all on public.memory_conversation_activity from anon, authenticated;
 revoke all on public.memory_conversation_turn_leases from anon, authenticated;
 revoke all on public.memory_consolidation_results from anon, authenticated;
-revoke all on function public.replace_mike_workflows(text, jsonb)
+revoke all on function public.replace_mike_skills(text, jsonb)
   from public, anon, authenticated;
-revoke all on function public.install_missing_default_workflows(text)
+revoke all on function public.install_missing_default_skills(text)
   from public, anon, authenticated;
-revoke all on function public.install_missing_default_workflows(text, jsonb)
+revoke all on function public.install_missing_default_skills(text, jsonb)
   from public, anon, authenticated;
 revoke all on function public.claim_db_jobs(integer, integer)
   from public, anon, authenticated;
@@ -8146,11 +7132,11 @@ revoke all on function public.claim_upload_processing_job(text, integer, integer
   from public, anon, authenticated;
 
 grant select, insert, update, delete
-  on public.default_workflow_installations,
+  on public.default_skill_installations,
      public.quick_actions,
-     public.mike_workflows,
-     public.workflow_addons,
-     public.mike_workflow_assets,
+     public.mike_skills,
+     public.skill_addons,
+     public.mike_skill_assets,
      public.memory_files,
      public.memory_consolidation_states,
      public.memory_conversation_activity,
@@ -8159,13 +7145,13 @@ grant select, insert, update, delete
   to service_role;
 
 grant execute
-  on function public.replace_mike_workflows(text, jsonb)
+  on function public.replace_mike_skills(text, jsonb)
   to service_role;
 grant execute
-  on function public.install_missing_default_workflows(text)
+  on function public.install_missing_default_skills(text)
   to service_role;
 grant execute
-  on function public.install_missing_default_workflows(text, jsonb)
+  on function public.install_missing_default_skills(text, jsonb)
   to service_role;
 grant execute
   on function public.replace_user_router_models(uuid, text, text[])
@@ -8276,7 +7262,7 @@ grant usage, select
 
 -- Migration date: 2026-09-14
 -- Document metadata and the durable cleanup intent commit together. This also
--- covers cascades from projects, workflows and account erasure.
+-- covers cascades from projects, skills and account erasure.
 create or replace function public.queue_document_version_cleanup()
 returns trigger
 language plpgsql security definer set search_path = ''
@@ -8528,24 +7514,43 @@ as $$
        and kind not in ('storage.cleanup', 'document.cleanup')
     returning id
   ), candidates as (
-    select id
-      from public.db_jobs
-     where (p_kind is null or kind = p_kind)
-       and ((status = 'pending' and run_at <= now())
-        -- Cleanup intents are retried forever, but politely: a revived
-        -- `failed` row waits for its own run_at like everything else.
-        or (status = 'failed'
-            and kind in ('storage.cleanup', 'document.cleanup')
-            and run_at <= now())
-        or (status = 'running'
-            and claimed_at < now() - make_interval(secs => p_stale_seconds)
-            and (
-              attempts < max_attempts
-              or kind in ('storage.cleanup', 'document.cleanup')
-            )))
-     order by run_at
-     limit p_limit
-       for update skip locked
+    -- One arm per way a row can be claimable, each read in run_at order
+    -- from its own partial index and stopped after p_limit unlocked rows,
+    -- then merged. A single OR of the three conditions could use no index
+    -- order, so every tick read and sorted every due row. Arms are disjoint
+    -- (by status, and by whether p_kind is given; that test is a one-time
+    -- filter). Each arm may lock up to p_limit rows it then does not claim;
+    -- those stay locked only until this statement's transaction ends.
+    select arms.id from (
+      select * from (select id,run_at from public.db_jobs
+        where p_kind is null and status = 'pending' and run_at <= now()
+        order by run_at limit p_limit for update skip locked) pending_any
+      union all
+      select * from (select id,run_at from public.db_jobs
+        where kind = p_kind and status = 'pending' and run_at <= now()
+        order by run_at limit p_limit for update skip locked) pending_kind
+      -- Cleanup intents are retried forever, but politely: a revived
+      -- `failed` row waits for its own run_at like everything else.
+      union all
+      select * from (select id,run_at from public.db_jobs
+        where status = 'failed'
+          and kind in ('storage.cleanup', 'document.cleanup')
+          and run_at <= now()
+          and (p_kind is null or kind = p_kind)
+        order by run_at limit p_limit for update skip locked) failed_cleanup
+      union all
+      select * from (select id,run_at from public.db_jobs
+        where status = 'running'
+          and claimed_at < now() - make_interval(secs => p_stale_seconds)
+          and (
+            attempts < max_attempts
+            or kind in ('storage.cleanup', 'document.cleanup')
+          )
+          and (p_kind is null or kind = p_kind)
+        order by run_at limit p_limit for update skip locked) stale_running
+    ) arms
+    order by arms.run_at
+    limit p_limit
   )
   update public.db_jobs j
      set status = 'running',
@@ -8579,8 +7584,9 @@ as $$
              then null
            else j.dedupe_key
          end
-    from candidates c
-   where j.id = c.id
+   -- Primary-key probes for the few claimed ids. A join to the CTE is
+   -- planned without knowing p_limit and hash-joined the whole table.
+   where j.id = any (array(select id from candidates))
   returning j.*;
 $$;
 revoke all on function public.claim_db_jobs(integer, integer, text)
@@ -8779,11 +7785,14 @@ CREATE TABLE IF NOT EXISTS public.user_google_drive_tokens (
   expires_at timestamptz,
   enabled boolean NOT NULL DEFAULT true,
   grant_id uuid NOT NULL DEFAULT gen_random_uuid(),
-  require_write_approval boolean NOT NULL DEFAULT false,
+  require_write_approval boolean NOT NULL DEFAULT true,
   read_only boolean NOT NULL DEFAULT false,
   disabled_tools text[] NOT NULL DEFAULT '{}',
   -- The Google account this connection signed in as; display only.
   account_email text,
+  -- When the credential was last used to call the third party, written at
+  -- most hourly (20261215_07_stored_credential_last_used.sql).
+  last_used_at timestamptz default now(),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT user_google_drive_tokens_pkey PRIMARY KEY (id),
@@ -8886,9 +7895,15 @@ create table if not exists public.user_google_workspace_tokens (
   scope text not null, expires_at timestamptz not null,
   write_enabled boolean not null default false,
   enabled boolean not null default true,
-  require_write_approval boolean not null default false,
+  require_write_approval boolean not null default true,
   read_only boolean not null default false,
   disabled_tools text[] not null default '{}',
+  -- When the credential was last used to call the third party, written at
+  -- most hourly (20261215_07_stored_credential_last_used.sql).
+  last_used_at timestamptz default now(),
+  -- When the grant was last connected again or its settings changed, so
+  -- the idle cleanup never deletes one somebody has just touched.
+  updated_at timestamptz not null default now(),
   constraint user_google_workspace_tokens_pkey primary key (id),
   constraint user_google_workspace_tokens_workspace_key
     unique nulls not distinct (user_id, org_id, provider),
@@ -8934,7 +7949,8 @@ begin
     grant_id = gen_random_uuid(), account_email = excluded.account_email, account_id = excluded.account_id, encrypted_access_token = excluded.encrypted_access_token,
     access_token_iv = excluded.access_token_iv, access_token_tag = excluded.access_token_tag,
     encrypted_refresh_token = excluded.encrypted_refresh_token, refresh_token_iv = excluded.refresh_token_iv, refresh_token_tag = excluded.refresh_token_tag,
-    scope = excluded.scope, expires_at = excluded.expires_at, write_enabled = excluded.write_enabled;
+    scope = excluded.scope, expires_at = excluded.expires_at, write_enabled = excluded.write_enabled,
+    updated_at = now();
   return true;
 end;
 $$;
@@ -8971,6 +7987,9 @@ create table if not exists public.user_courtlistener_connections (
   encrypted_key text,
   iv text,
   auth_tag text,
+  -- When the credential was last used to call the third party, written at
+  -- most hourly (20261215_07_stored_credential_last_used.sql).
+  last_used_at timestamptz default now(),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint user_courtlistener_connections_key_check check (
@@ -9013,12 +8032,12 @@ begin
       values(p_item_id,p_org_id,p_to_user_id,'owner',p_actor_id)
       on conflict(project_id,user_id) do update set role='owner',assigned_by=excluded.assigned_by,updated_at=now();
     end if;
-  elsif p_kind='workflow' then
-    select w.visibility into visibility from public.workflows w where w.id=p_item_id and w.org_id=p_org_id;
+  elsif p_kind='skill' then
+    select w.visibility into visibility from public.skills w where w.id=p_item_id and w.org_id=p_org_id;
     if target_role<>'owner' or visibility<>'organization' then
-      insert into public.workflow_org_access_overrides(workflow_id,org_id,user_id,role,assigned_by)
+      insert into public.skill_org_access_overrides(skill_id,org_id,user_id,role,assigned_by)
       values(p_item_id,p_org_id,p_to_user_id,'owner',p_actor_id)
-      on conflict(workflow_id,user_id) do update set role='owner',assigned_by=excluded.assigned_by,updated_at=now();
+      on conflict(skill_id,user_id) do update set role='owner',assigned_by=excluded.assigned_by,updated_at=now();
     end if;
   elsif p_kind='chat' then
     insert into public.chat_access_grants(chat_id,email,role,created_by) values(p_item_id,lower(target_email),'owner',p_actor_id)
@@ -9115,8 +8134,8 @@ $$;
 drop trigger if exists org_archive_cleanup on public.projects;
 create trigger org_archive_cleanup after delete on public.projects for each row execute function public.org_archive_deleted_item('project');
 
-drop trigger if exists org_archive_cleanup on public.workflows;
-create trigger org_archive_cleanup after delete on public.workflows for each row execute function public.org_archive_deleted_item('workflow');
+drop trigger if exists org_archive_cleanup on public.skills;
+create trigger org_archive_cleanup after delete on public.skills for each row execute function public.org_archive_deleted_item('skill');
 
 drop trigger if exists org_archive_cleanup on public.chats;
 create trigger org_archive_cleanup after delete on public.chats for each row execute function public.org_archive_deleted_item('chat');
@@ -9138,7 +8157,7 @@ begin
   select * into archived from public.org_departure_archives where id=p_archive_id and org_id=p_org_id for update;
   if not found then raise exception 'Archived item not found' using errcode='P0002'; end if;
   if not p_delete and archived.expires_at<=now() then raise exception 'The recovery period has ended' using errcode='23514'; end if;
-  item_table:=case archived.kind when 'project' then 'projects' when 'workflow' then 'workflows' when 'chat' then 'chats'
+  item_table:=case archived.kind when 'project' then 'projects' when 'skill' then 'skills' when 'chat' then 'chats'
     when 'tabular_review' then 'tabular_reviews' else 'documents' end;
   if p_delete then
     execute format('delete from public.%I where id=$1 and org_id=$2',item_table) using archived.item_id,p_org_id;
@@ -9167,7 +8186,7 @@ declare archived record; item_table text; deleted integer:=0;
 begin
   for archived in select * from public.org_departure_archives where expires_at<=now()
     order by expires_at,id limit greatest(1,least(p_limit,1000)) for update skip locked loop
-    item_table:=case archived.kind when 'project' then 'projects' when 'workflow' then 'workflows' when 'chat' then 'chats'
+    item_table:=case archived.kind when 'project' then 'projects' when 'skill' then 'skills' when 'chat' then 'chats'
       when 'tabular_review' then 'tabular_reviews' else 'documents' end;
     execute format('delete from public.%I where id=$1 and org_id=$2 and archived_at is not null',item_table) using archived.item_id,archived.org_id;
     delete from public.org_departure_archives where id=archived.id;
@@ -9215,8 +8234,8 @@ grant execute on function public.request_account_deletion(uuid,text) to service_
 revoke all on function public.project_access_role(uuid,uuid,uuid,text,text) from public,anon,authenticated;
 grant execute on function public.project_access_role(uuid,uuid,uuid,text,text) to service_role;
 
-revoke all on function public.workflow_access_role(uuid,uuid,uuid,text,text) from public,anon,authenticated;
-grant execute on function public.workflow_access_role(uuid,uuid,uuid,text,text) to service_role;
+revoke all on function public.skill_access_role(uuid,uuid,uuid,text,text) from public,anon,authenticated;
+grant execute on function public.skill_access_role(uuid,uuid,uuid,text,text) to service_role;
 
 revoke all on function public.chat_access_role(uuid,uuid,uuid,uuid,text,text) from public,anon,authenticated;
 grant execute on function public.chat_access_role(uuid,uuid,uuid,uuid,text,text) to service_role;
@@ -9254,7 +8273,7 @@ revoke all on function public.list_org_departure_archives(uuid,uuid,integer,inte
 grant execute on function public.list_org_departure_archives(uuid,uuid,integer,integer) to service_role;
 
 -- The archive as the Departed members view lists it: every unexpired item
--- with whose it was and what a project or workflow holds, in one read that
+-- with whose it was and what a project or skill holds, in one read that
 -- rechecks the caller is an owner. A deleted account leaves no profile, so
 -- its name and email come back null.
 create or replace function public.list_org_departure_work(p_org_id uuid,p_actor_id uuid,p_limit integer default 2001)
@@ -9263,7 +8282,7 @@ returns table(id uuid,kind text,item_id uuid,title text,archived_at timestamptz,
 language sql stable set search_path = public as $$
   select a.id,a.kind,a.item_id,a.title,a.archived_at,a.expires_at,a.former_user_id,p.display_name,p.email,
     case a.kind when 'project' then (select count(*)::integer from public.documents d where d.project_id=a.item_id)
-      when 'workflow' then (select count(*)::integer from public.documents d where d.workflow_id=a.item_id) end,
+      when 'skill' then (select count(*)::integer from public.documents d where d.skill_id=a.item_id) end,
     case when a.kind='project' then (select count(*)::integer from public.chats c where c.project_id=a.item_id) end,
     case when a.kind='project' then (select count(*)::integer from public.tabular_reviews r where r.project_id=a.item_id) end
   from public.org_departure_archives a
@@ -9274,6 +8293,170 @@ language sql stable set search_path = public as $$
 $$;
 revoke all on function public.list_org_departure_work(uuid,uuid,integer) from public,anon,authenticated;
 grant execute on function public.list_org_departure_work(uuid,uuid,integer) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- API key usage (backend/migrations/20261209_01_api_key_usage.sql,
+-- 20261210_01_api_key_usage_batches.sql)
+-- ---------------------------------------------------------------------------
+-- Daily totals of model usage on API keys, for Settings > Usage and an
+-- organization's Usage page. Only the backend reads or writes them.
+
+create table if not exists public.api_key_usage_daily (
+  id bigint generated always as identity primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  -- The team organization the work was in; null for the Personal workspace.
+  org_id uuid references public.organizations(id) on delete cascade,
+  day date not null,
+  model text not null check (length(model) between 1 and 200),
+  provider text not null check (length(provider) between 1 and 60),
+  -- Whose key the call ran on: the person's own, their organization's, or
+  -- the deployment's (its environment).
+  key_source text not null check (key_source in ('user', 'org', 'env')),
+  -- Where in the app the call was made: chat, tabular review, titles, ...
+  surface text not null check (length(surface) between 1 and 60),
+  requests bigint not null default 0 check (requests >= 0),
+  -- Input excludes the prompt read from or written to a provider's cache,
+  -- which the two cache columns count.
+  input_tokens bigint not null default 0 check (input_tokens >= 0),
+  output_tokens bigint not null default 0 check (output_tokens >= 0),
+  cache_read_tokens bigint not null default 0 check (cache_read_tokens >= 0),
+  cache_write_tokens bigint not null default 0 check (cache_write_tokens >= 0),
+  updated_at timestamptz not null default now()
+);
+
+-- The row's identity; also serves a person's own reads (user, workspace, day).
+create unique index if not exists api_key_usage_daily_key
+  on public.api_key_usage_daily (
+    user_id,
+    (coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid)),
+    day, model, provider, key_source, surface
+  );
+
+-- An organization's reads, every member's rows over a range of days.
+create index if not exists api_key_usage_daily_org_day
+  on public.api_key_usage_daily (org_id, day)
+  where org_id is not null;
+
+alter table public.api_key_usage_daily enable row level security;
+revoke all on public.api_key_usage_daily from public, anon, authenticated;
+grant select on public.api_key_usage_daily to service_role;
+
+-- The ids of the batches of totals already added. A batch keeps its id each
+-- time the backend sends it, so one whose write committed but looked failed
+-- is not added again. Only record_api_key_usage() reads or writes them.
+create table if not exists public.api_key_usage_batches (
+  batch_id uuid primary key,
+  recorded_at timestamptz not null default now()
+);
+
+-- Serves the clearing of old ids.
+create index if not exists api_key_usage_batches_recorded_at
+  on public.api_key_usage_batches (recorded_at);
+
+alter table public.api_key_usage_batches enable row level security;
+revoke all on public.api_key_usage_batches from public, anon, authenticated;
+
+-- Adds a batch of daily totals, once: `p_batch_id` names the batch, and
+-- `p_rows` is a JSON array of objects with the columns above (user_id,
+-- org_id, day, model, provider, key_source, surface, requests and the four
+-- token counts). A personal organization's id is stored as the Personal
+-- workspace (null). Rows whose account or organization has gone since the
+-- call are skipped. The id and the totals commit together, so a batch whose
+-- write failed before commit is added when it is sent again.
+create or replace function public.record_api_key_usage(p_batch_id uuid, p_rows jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if p_batch_id is null then
+    raise exception 'record_api_key_usage expects a batch id'
+      using errcode = '22023';
+  end if;
+  if p_rows is null or jsonb_typeof(p_rows) <> 'array' then
+    raise exception 'record_api_key_usage expects a JSON array'
+      using errcode = '22023';
+  end if;
+
+  -- A batch sent again after a write that had committed finds its id here
+  -- and adds nothing. One sent again while its first write is still running
+  -- waits on this insert until that write commits or rolls back.
+  insert into public.api_key_usage_batches (batch_id)
+  values (p_batch_id)
+  on conflict (batch_id) do nothing;
+  if not found then
+    return;
+  end if;
+
+  -- Ids are needed only while their batch may be sent again, which is
+  -- seconds. Old ones are cleared a few at a time, leaving any that another
+  -- writer is clearing.
+  delete from public.api_key_usage_batches
+  where batch_id in (
+    select b.batch_id
+    from public.api_key_usage_batches b
+    where b.recorded_at < now() - interval '1 day'
+    order by b.recorded_at
+    limit 200
+    for update skip locked
+  );
+
+  insert into public.api_key_usage_daily as u (
+    user_id, org_id, day, model, provider, key_source, surface, requests,
+    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+  )
+  select
+    r.user_id,
+    case when o.kind = 'team' then o.id end,
+    r.day, r.model, r.provider, r.key_source, r.surface,
+    sum(greatest(coalesce(r.requests, 0), 0)),
+    sum(greatest(coalesce(r.input_tokens, 0), 0)),
+    sum(greatest(coalesce(r.output_tokens, 0), 0)),
+    sum(greatest(coalesce(r.cache_read_tokens, 0), 0)),
+    sum(greatest(coalesce(r.cache_write_tokens, 0), 0))
+  from jsonb_to_recordset(p_rows) as r(
+    user_id uuid,
+    org_id uuid,
+    day date,
+    model text,
+    provider text,
+    key_source text,
+    surface text,
+    requests bigint,
+    input_tokens bigint,
+    output_tokens bigint,
+    cache_read_tokens bigint,
+    cache_write_tokens bigint
+  )
+  join auth.users a on a.id = r.user_id
+  left join public.organizations o on o.id = r.org_id
+  -- A named organization that no longer exists drops its rows rather than
+  -- filing them under Personal.
+  where (r.org_id is null or o.id is not null)
+    and r.day is not null
+  group by
+    r.user_id, case when o.kind = 'team' then o.id end,
+    r.day, r.model, r.provider, r.key_source, r.surface
+  -- One order for every writer, so concurrent batches cannot deadlock.
+  order by 1, 2, 3, 4, 5, 6, 7
+  on conflict (
+    user_id,
+    (coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid)),
+    day, model, provider, key_source, surface
+  )
+  do update set
+    requests = u.requests + excluded.requests,
+    input_tokens = u.input_tokens + excluded.input_tokens,
+    output_tokens = u.output_tokens + excluded.output_tokens,
+    cache_read_tokens = u.cache_read_tokens + excluded.cache_read_tokens,
+    cache_write_tokens = u.cache_write_tokens + excluded.cache_write_tokens,
+    updated_at = now();
+end;
+$$;
+
+revoke all on function public.record_api_key_usage(uuid, jsonb) from public, anon, authenticated;
+grant execute on function public.record_api_key_usage(uuid, jsonb) to service_role;
 
 -- ---------------------------------------------------------------------------
 -- Migration ledger (backend/migrations/20261009_03_schema_migrations.sql)
@@ -9337,7 +8520,7 @@ begin
   if new.org_id is null and new.document_id is not null then
     select coalesce(d.org_id,p.org_id,w.org_id) into new.org_id from public.documents d
       left join public.projects p on p.id=d.project_id
-      left join public.workflows w on w.id=d.workflow_id where d.id=new.document_id;
+      left join public.skills w on w.id=d.skill_id where d.id=new.document_id;
   end if;
   return new;
 end;
@@ -9370,7 +8553,7 @@ begin
 end;
 $$;
 do $$ declare t text; begin
-  foreach t in array array['org_members','org_invitations','projects','workflows','documents','chats','tabular_reviews','memory_files'] loop
+  foreach t in array array['org_members','org_invitations','projects','skills','documents','chats','tabular_reviews','memory_files'] loop
     execute format('drop trigger if exists require_active_organization on public.%I',t);
     execute format('create trigger require_active_organization before insert or update of org_id on public.%I for each row execute function public.require_active_organization()',t);
   end loop;
@@ -9418,10 +8601,11 @@ begin
   for org in select id,name from public.organizations where purge_after<=now()
     order by purge_after,id limit greatest(1,least(p_limit,100)) for update skip locked loop
     delete from public.projects where org_id=org.id;
-    delete from public.workflows where org_id=org.id;
+    delete from public.skills where org_id=org.id;
     delete from public.documents where org_id=org.id;
     delete from public.tabular_reviews where org_id=org.id;
     delete from public.chats where org_id=org.id;
+    delete from public.word_chats where org_id=org.id;
     delete from public.memory_files where org_id=org.id;
     insert into public.audit_events(org_id,action,title,surface) values(org.id,'org.purged',org.name,'organization');
     delete from public.organizations where id=org.id;
@@ -9493,9 +8677,9 @@ as $$
   end;
 $$;
 
-create or replace function public.workflow_access_role(
-  p_workflow_id uuid,
-  p_workflow_user_id uuid,
+create or replace function public.skill_access_role(
+  p_skill_id uuid,
+  p_skill_user_id uuid,
   p_org_id uuid,
   p_user_id text,
   p_user_email text
@@ -9507,45 +8691,45 @@ set search_path = public
 as $$
   select case
     when not public.org_is_active(p_org_id) then null
-    when exists(select 1 from public.workflows where id=p_workflow_id and archived_at is not null) then null
+    when exists(select 1 from public.skills where id=p_skill_id and archived_at is not null) then null
     when p_org_id is not null then (
       select case
-        when p_workflow_user_id::text = p_user_id then 'owner'
+        when p_skill_user_id::text = p_user_id then 'owner'
         -- As for projects: public, or left without an Owner.
         when m.role = 'owner' and (
           (
-            select workflow.visibility from public.workflows workflow
-            where workflow.id = p_workflow_id
+            select skill.visibility from public.skills skill
+            where skill.id = p_skill_id
           ) = 'organization'
-          or public.workflow_is_ownerless(
-            p_workflow_id, p_workflow_user_id, p_org_id
+          or public.skill_is_ownerless(
+            p_skill_id, p_skill_user_id, p_org_id
           )
         ) then 'owner'
         when o.role = 'deny' then null
         when o.role in ('owner', 'editor', 'viewer') then o.role
         when (
-          select workflow.visibility from public.workflows workflow
-          where workflow.id = p_workflow_id
+          select skill.visibility from public.skills skill
+          where skill.id = p_skill_id
         ) = 'organization' then 'editor'
         else null
       end
       from public.org_members m
-      left join public.workflow_org_access_overrides o
-        on o.workflow_id = p_workflow_id
+      left join public.skill_org_access_overrides o
+        on o.skill_id = p_skill_id
        and o.org_id = p_org_id
        and o.user_id = m.user_id
       where m.org_id = p_org_id and m.user_id::text = p_user_id
     )
-    when p_workflow_user_id::text = p_user_id then 'owner'
+    when p_skill_user_id::text = p_user_id then 'owner'
     else (
-      -- BOTH sides lowered. get_workflows_overview lists a share with
+      -- BOTH sides lowered. get_skills_overview lists a share with
       -- lower() on both, so a legacy mixed-case row listed for its recipient
       -- and then 404'd the moment they opened it (and re-sharing produced a
       -- second row rather than updating the first). The 02 migration
       -- normalizes the stored values and adds a lowercase CHECK; this stays
       -- symmetrical with the overview regardless.
-      select s.role from public.workflow_shares s
-      where s.workflow_id = p_workflow_id
+      select s.role from public.skill_shares s
+      where s.skill_id = p_skill_id
         and coalesce(p_user_email, '') <> ''
         and lower(s.shared_with_email) = lower(p_user_email)
       limit 1
@@ -9568,7 +8752,7 @@ as $$
     when not public.org_is_active(p_org_id) then null
     when not exists (
       select 1 from public.org_members m
-      where m.org_id = p_org_id and m.user_id::text = p_user_id
+      where m.org_id = p_org_id and m.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
     ) then null
     when p_creator_id::text = p_user_id then 'owner'
     else p_grant_role
@@ -9731,8 +8915,25 @@ as $$
   -- to its author too, and learns into that author's memory FOR THAT
   -- WORKSPACE (memory_source_org_id says which). A chat in an organization's
   -- project is the project's, and never learns into anybody's own memory.
+  -- A Word chat is never shared and never in a project: it is a standalone
+  -- chat that only its author, while still a member, can reach.
   select case
-    when p_surface = 'word' then p_project_id is null
+    when p_surface = 'word' then
+      p_project_id is null
+      and exists (
+        select 1
+        from public.word_chats chat
+        where chat.id = p_conversation_id
+          and chat.user_id = p_actor_user_id
+          and (
+            not public.org_is_team(chat.org_id)
+            or exists (
+              select 1 from public.active_org_members member
+              where member.org_id = chat.org_id
+                and member.user_id = p_actor_user_id
+            )
+          )
+      )
     when p_surface = 'chat' then
       exists (
         select 1
@@ -9824,7 +9025,7 @@ begin
     actor:=coalesce(nullif(current_setting('mike.departure_actor',true),'')::uuid,successor);
     -- Sharing writes lock their parent. Lock roots before classifying them.
     perform id from public.projects where org_id=old.org_id order by id for update;
-    perform id from public.workflows where org_id=old.org_id order by id for update;
+    perform id from public.skills where org_id=old.org_id order by id for update;
     perform id from public.chats where org_id=old.org_id order by id for update;
     perform id from public.tabular_reviews where org_id=old.org_id order by id for update;
     perform id from public.documents where org_id=old.org_id order by id for update;
@@ -9837,7 +9038,7 @@ begin
         end if;
         perform public.assign_org_departure_item(old.org_id,item.kind,item.item_id,successor,actor);
       else
-        item_table:=case item.kind when 'project' then 'projects' when 'workflow' then 'workflows'
+        item_table:=case item.kind when 'project' then 'projects' when 'skill' then 'skills'
           when 'chat' then 'chats' when 'tabular_review' then 'tabular_reviews' else 'documents' end;
         if item.kind='document' then
           select coalesce(v.filename,'Untitled document') into item_title from public.documents d
@@ -9865,13 +9066,13 @@ begin
   end if;
   if public.org_is_team(old.org_id) then
     update public.projects set user_id=null where org_id=old.org_id and user_id=old.user_id;
-    update public.workflows set user_id=null where org_id=old.org_id and user_id=old.user_id;
+    update public.skills set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.chats set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.tabular_reviews set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.documents set user_id=null where org_id=old.org_id and user_id=old.user_id;
   end if;
   delete from public.project_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
-  delete from public.workflow_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
+  delete from public.skill_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
   delete from public.chat_access_grants g using public.chats c,public.user_profiles p
     where g.chat_id=c.id and c.org_id=old.org_id and p.user_id=old.user_id and g.email=lower(p.email);
   delete from public.tabular_review_access_grants g using public.tabular_reviews r,public.user_profiles p
@@ -9893,8 +9094,8 @@ returns setof public.audit_events language sql stable set search_path = public, 
       or public.review_access_role(v.id,v.user_id,v.project_id,v.org_id,p_actor_id::text,p_actor_email) is not null
       or (d.id is not null and (
         public.project_access_role(dp.id,dp.user_id,dp.org_id,p_actor_id::text,p_actor_email) is not null
-        or public.workflow_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
-        or (d.project_id is null and d.workflow_id is null and d.user_id=p_actor_id and d.archived_at is null)
+        or public.skill_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
+        or (d.project_id is null and d.skill_id is null and d.user_id=p_actor_id and d.archived_at is null)
       ))
     ) as can_view
     from public.audit_events a
@@ -9903,7 +9104,7 @@ returns setof public.audit_events language sql stable set search_path = public, 
     left join public.tabular_reviews v on v.id=a.review_id
     left join public.documents d on d.id=a.document_id
     left join public.projects dp on dp.id=d.project_id
-    left join public.workflows w on w.id=d.workflow_id
+    left join public.skills w on w.id=d.skill_id
     where a.org_id=p_org_id and exists(
       select 1 from public.active_org_members m where m.org_id=p_org_id and m.user_id=p_actor_id and m.role in ('owner','admin')
     )
@@ -9926,7 +9127,7 @@ alter table public.org_members add constraint org_members_private_content_admin
 create table if not exists public.org_private_content_access (
   org_id uuid not null,
   user_id uuid not null,
-  kind text not null check(kind in ('project','workflow','chat','tabular_review','document')),
+  kind text not null check(kind in ('project','skill','chat','tabular_review','document')),
   item_id uuid not null,
   opened_at timestamptz not null default now(),
   primary key(org_id,user_id,kind,item_id),
@@ -9949,7 +9150,7 @@ create or replace function public.org_private_content_items(p_org_id uuid)
 returns table(kind text,item_id uuid,title text,user_id uuid) language sql stable set search_path=public,pg_temp as $$
   select 'project',id,name,user_id from public.projects
     where org_id=p_org_id and archived_at is null and visibility='private'
-  union all select 'workflow',id,title,user_id from public.workflows
+  union all select 'skill',id,title,user_id from public.skills
     where org_id=p_org_id and archived_at is null and visibility='private'
   union all select 'chat',id,title,user_id from public.chats
     where org_id=p_org_id and archived_at is null and project_id is null
@@ -9957,7 +9158,7 @@ returns table(kind text,item_id uuid,title text,user_id uuid) language sql stabl
     where org_id=p_org_id and archived_at is null and project_id is null
   union all select 'document',d.id,coalesce(v.filename,'Untitled document'),d.user_id
     from public.documents d left join public.document_versions v on v.id=d.current_version_id and v.deleted_at is null
-    where d.org_id=p_org_id and d.archived_at is null and d.project_id is null and d.workflow_id is null;
+    where d.org_id=p_org_id and d.archived_at is null and d.project_id is null and d.skill_id is null;
 $$;
 
 create or replace function public.org_private_access_role(p_org_id uuid,p_kind text,p_item_id uuid,p_user_id text)
@@ -10040,14 +9241,49 @@ $$;
 create or replace function public.list_org_private_content(p_org_id uuid,p_actor_id uuid,p_limit integer default 50,p_offset integer default 0,p_search text default '')
 returns table(kind text,item_id uuid,title text,user_id uuid,display_name text,email text,has_access boolean)
 language plpgsql stable set search_path=public,pg_temp as $$
+declare page_end bigint := greatest(0,p_offset)::bigint+greatest(1,least(p_limit,101));
 begin
   if not public.can_access_org_private_content(p_org_id,p_actor_id) then
     raise exception 'Private content permission required' using errcode='42501';
   end if;
+  -- The catalogue of org_private_content_items, one arm per kind. The page
+  -- is ordered by (lower(title), kind, item_id) and kind is constant within
+  -- an arm, so the page can only contain each arm's first offset+limit rows
+  -- in (lower(title), id) order: each arm stops there (index order for
+  -- projects, skills, chats and reviews) and only those are sorted.
   return query select item.kind,item.item_id,item.title,item.user_id,profile.display_name,profile.email,
     exists(select 1 from public.org_private_content_access a where a.org_id=p_org_id and a.user_id=p_actor_id and a.kind=item.kind and a.item_id=item.item_id)
-    from public.org_private_content_items(p_org_id) item left join public.user_profiles profile on profile.user_id=item.user_id
-    where item.user_id is distinct from p_actor_id and (p_search='' or position(lower(p_search) in lower(coalesce(item.title,'')))>0)
+    from (
+      select * from (select 'project'::text kind,p.id item_id,p.name title,p.user_id
+        from public.projects p
+        where p.org_id=p_org_id and p.archived_at is null and p.visibility='private' and p.user_id is distinct from p_actor_id
+          and (p_search='' or position(lower(p_search) in lower(coalesce(p.name,'')))>0)
+        order by lower(p.name) nulls last,p.id limit page_end) project_page
+      union all
+      select * from (select 'skill'::text kind,w.id item_id,w.title title,w.user_id
+        from public.skills w
+        where w.org_id=p_org_id and w.archived_at is null and w.visibility='private' and w.user_id is distinct from p_actor_id
+          and (p_search='' or position(lower(p_search) in lower(coalesce(w.title,'')))>0)
+        order by lower(w.title) nulls last,w.id limit page_end) skill_page
+      union all
+      select * from (select 'chat'::text kind,c.id item_id,c.title title,c.user_id
+        from public.chats c
+        where c.org_id=p_org_id and c.archived_at is null and c.project_id is null and c.user_id is distinct from p_actor_id
+          and (p_search='' or position(lower(p_search) in lower(coalesce(c.title,'')))>0)
+        order by lower(c.title) nulls last,c.id limit page_end) chat_page
+      union all
+      select * from (select 'tabular_review'::text kind,r.id item_id,r.title title,r.user_id
+        from public.tabular_reviews r
+        where r.org_id=p_org_id and r.archived_at is null and r.project_id is null and r.user_id is distinct from p_actor_id
+          and (p_search='' or position(lower(p_search) in lower(coalesce(r.title,'')))>0)
+        order by lower(r.title) nulls last,r.id limit page_end) tabular_review_page
+      union all
+      select * from (select 'document'::text kind,d.id item_id,coalesce(v.filename,'Untitled document') title,d.user_id
+        from public.documents d left join public.document_versions v on v.id=d.current_version_id and v.deleted_at is null
+        where d.org_id=p_org_id and d.archived_at is null and d.project_id is null and d.skill_id is null and d.user_id is distinct from p_actor_id
+          and (p_search='' or position(lower(p_search) in lower(coalesce(coalesce(v.filename,'Untitled document'),'')))>0)
+        order by lower(coalesce(v.filename,'Untitled document')) nulls last,d.id limit page_end) document_page
+    ) item left join public.user_profiles profile on profile.user_id=item.user_id
     order by lower(item.title) nulls last,item.kind,item.item_id
     limit greatest(1,least(p_limit,101)) offset greatest(0,p_offset);
 end;
@@ -10079,7 +9315,7 @@ begin
 end;
 $$;
 do $$ declare item record; begin
-  for item in select * from (values('projects','project'),('workflows','workflow'),('chats','chat'),('tabular_reviews','tabular_review'),('documents','document')) as items(table_name,kind) loop
+  for item in select * from (values('projects','project'),('skills','skill'),('chats','chat'),('tabular_reviews','tabular_review'),('documents','document')) as items(table_name,kind) loop
     execute format('drop trigger if exists clear_org_private_item_access on public.%I',item.table_name);
     execute format('create trigger clear_org_private_item_access after update or delete on public.%I for each row execute function public.clear_org_private_item_access(%L)',item.table_name,item.kind);
   end loop;
@@ -10158,7 +9394,7 @@ as $$
         on o.project_id = p_project_id
        and o.org_id = p_org_id
        and o.user_id = m.user_id
-      where m.org_id = p_org_id and m.user_id::text = p_user_id
+      where m.org_id = p_org_id and m.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
     )
     when p_project_user_id::text = p_user_id then 'owner'
     else (
@@ -10171,9 +9407,9 @@ as $$
   end), public.org_private_access_role(p_org_id,'project',p_project_id,p_user_id));
 $$;
 
-create or replace function public.workflow_access_role(
-  p_workflow_id uuid,
-  p_workflow_user_id uuid,
+create or replace function public.skill_access_role(
+  p_skill_id uuid,
+  p_skill_user_id uuid,
   p_org_id uuid,
   p_user_id text,
   p_user_email text
@@ -10185,50 +9421,50 @@ set search_path = public
 as $$
   select coalesce((case
     when not public.org_is_active(p_org_id) then null
-    when exists(select 1 from public.workflows where id=p_workflow_id and archived_at is not null) then null
+    when exists(select 1 from public.skills where id=p_skill_id and archived_at is not null) then null
     when p_org_id is not null then (
       select case
-        when p_workflow_user_id::text = p_user_id then 'owner'
+        when p_skill_user_id::text = p_user_id then 'owner'
         -- As for projects: public, or left without an Owner.
         when m.role = 'owner' and (
           (
-            select workflow.visibility from public.workflows workflow
-            where workflow.id = p_workflow_id
+            select skill.visibility from public.skills skill
+            where skill.id = p_skill_id
           ) = 'organization'
-          or public.workflow_is_ownerless(
-            p_workflow_id, p_workflow_user_id, p_org_id
+          or public.skill_is_ownerless(
+            p_skill_id, p_skill_user_id, p_org_id
           )
         ) then 'owner'
         when o.role = 'deny' then null
         when o.role in ('owner', 'editor', 'viewer') then o.role
         when (
-          select workflow.visibility from public.workflows workflow
-          where workflow.id = p_workflow_id
+          select skill.visibility from public.skills skill
+          where skill.id = p_skill_id
         ) = 'organization' then 'editor'
         else null
       end
       from public.org_members m
-      left join public.workflow_org_access_overrides o
-        on o.workflow_id = p_workflow_id
+      left join public.skill_org_access_overrides o
+        on o.skill_id = p_skill_id
        and o.org_id = p_org_id
        and o.user_id = m.user_id
-      where m.org_id = p_org_id and m.user_id::text = p_user_id
+      where m.org_id = p_org_id and m.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
     )
-    when p_workflow_user_id::text = p_user_id then 'owner'
+    when p_skill_user_id::text = p_user_id then 'owner'
     else (
-      -- BOTH sides lowered. get_workflows_overview lists a share with
+      -- BOTH sides lowered. get_skills_overview lists a share with
       -- lower() on both, so a legacy mixed-case row listed for its recipient
       -- and then 404'd the moment they opened it (and re-sharing produced a
       -- second row rather than updating the first). The 02 migration
       -- normalizes the stored values and adds a lowercase CHECK; this stays
       -- symmetrical with the overview regardless.
-      select s.role from public.workflow_shares s
-      where s.workflow_id = p_workflow_id
+      select s.role from public.skill_shares s
+      where s.skill_id = p_skill_id
         and coalesce(p_user_email, '') <> ''
         and lower(s.shared_with_email) = lower(p_user_email)
       limit 1
     )
-  end), public.org_private_access_role(p_org_id,'workflow',p_workflow_id,p_user_id));
+  end), public.org_private_access_role(p_org_id,'skill',p_skill_id,p_user_id));
 $$;
 
 create or replace function public.chat_access_role(
@@ -10273,6 +9509,159 @@ as $$
       limit 1
     )
   end), public.org_private_access_role(p_org_id,'chat',p_chat_id,p_user_id));
+$$;
+
+-- GET /chat. The list form of chat_access_role above: the same ladder, evaluated
+-- with set-based joins so the planner reaches the caller's chats through indexes
+-- instead of calling the verdict for every row (MIKE-BACKEND-F). Kept next to
+-- the verdict it mirrors; backend/src/modules/chat/__tests__/chat.overview.sql
+-- proves the two agree row for row.
+create or replace function public.get_chats_overview(
+  p_user_id text,
+  p_user_email text,
+  p_limit integer default null,
+  p_offset integer default 0,
+  p_before_updated_at timestamptz default null,
+  p_before_id uuid default null,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  project_id uuid,
+  user_id text,
+  title text,
+  model text,
+  created_at timestamptz,
+  updated_at timestamptz,
+  project_name text,
+  is_owner boolean,
+  access_role text
+)
+language sql
+stable
+set search_path = public
+as $$
+-- Who is asking. The API passes the account id as text and the ladder only
+-- ever compares it as text, so a value that is not a uuid matches no creator;
+-- grants are stored lowercased.
+with actor as materialized (
+  select
+    case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         then p_user_id::uuid end as id,
+    case when coalesce(p_user_email, '') <> '' then lower(p_user_email) end as email
+),
+-- The caller's organizations, plus the one derived fact the private-content
+-- fallback needs (can_access_org_private_content, inlined).
+membership as materialized (
+  select m.org_id, m.role,
+         (o.kind = 'team' and o.deleted_at is null
+          and (m.role = 'owner' or (m.role = 'admin' and m.can_access_private_content))) as opens_private
+  from public.org_members m
+  join public.organizations o on o.id = m.org_id
+  where m.user_id = (select id from actor)
+),
+-- Projects worth a verdict. Each indexed lookup is a superset of one branch
+-- of project_access_role, so no reachable project is missed; the verdict
+-- below removes the rest.
+project_candidates as materialized (
+  select p.id from public.projects p where p.user_id = (select id from actor)
+  union
+  select p.id from public.projects p join membership m on m.org_id = p.org_id
+  union
+  select g.project_id from public.project_access_grants g where g.email = (select email from actor)
+  union
+  select x.item_id from public.org_private_content_access x
+    where x.user_id = (select id from actor) and x.kind = 'project'
+),
+-- project_access_role, set-based: the same branches in the same order, one
+-- row per candidate. The coalesce is its org_private_access_role fallback
+-- (a private project the caller opened as an owner or permitted admin).
+reachable_projects as materialized (
+  select p.id, p.name,
+    coalesce(
+      case
+        when p.org_id is not null and (o.id is null or o.deleted_at is not null) then null
+        when p.archived_at is not null then null
+        when p.org_id is not null then
+          case
+            when m.org_id is null then null
+            when p.user_id = (select id from actor) then 'owner'
+            when m.role = 'owner' and (p.visibility = 'organization'
+                 or public.project_is_ownerless(p.id, p.user_id, p.org_id)) then 'owner'
+            when ov.role = 'deny' then null
+            when ov.role in ('owner', 'editor', 'viewer') then ov.role
+            when p.visibility = 'organization' then 'editor'
+          end
+        when p.user_id = (select id from actor) then 'owner'
+        else g.role
+      end,
+      case when x.item_id is not null and m.opens_private
+                and p.archived_at is null and p.visibility = 'private' then 'viewer' end
+    ) as role
+  from project_candidates c
+  join public.projects p on p.id = c.id
+  left join public.organizations o on o.id = p.org_id
+  left join membership m on m.org_id = p.org_id
+  left join public.project_org_access_overrides ov
+    on ov.project_id = p.id and ov.org_id = p.org_id and ov.user_id = (select id from actor)
+  left join public.project_access_grants g on g.project_id = p.id and g.email = (select email from actor)
+  left join public.org_private_content_access x
+    on x.org_id = p.org_id and x.user_id = (select id from actor) and x.kind = 'project' and x.item_id = p.id
+),
+-- Direct chat grants and opened private chats for the caller; both tiny.
+granted_chats as materialized (
+  select g.chat_id, g.role from public.chat_access_grants g where g.email = (select email from actor)
+),
+opened_chats as materialized (
+  select x.org_id, x.item_id from public.org_private_content_access x
+  where x.user_id = (select id from actor) and x.kind = 'chat'
+)
+-- chat_access_role, set-based, evaluated only for rows the candidate predicate
+-- admits. Branch order mirrors the function; the coalesce is its
+-- org_private_access_role fallback (an opened private standalone chat).
+select c.id, c.project_id, c.user_id::text as user_id, c.title, c.model, c.created_at, c.updated_at,
+       rp.name as project_name,
+       coalesce(c.user_id = (select id from actor), false) as is_owner,
+       verdict.role as access_role
+from public.chats c
+left join reachable_projects rp on rp.id = c.project_id
+left join granted_chats g on g.chat_id = c.id
+left join opened_chats x on x.item_id = c.id and x.org_id = c.org_id
+left join membership m on m.org_id = c.org_id
+left join public.organizations o on o.id = c.org_id
+cross join lateral (
+  select coalesce(
+    case
+      when c.org_id is not null and (o.id is null or o.deleted_at is not null) then null
+      when c.project_id is not null then rp.role
+      when o.kind = 'team' then
+        case when m.org_id is null then null
+             when c.user_id = (select id from actor) then 'owner'
+             else g.role end
+      when c.user_id = (select id from actor) then 'owner'
+      else g.role
+    end,
+    case when x.item_id is not null and m.opens_private and c.project_id is null then 'viewer' end
+  ) as role
+) verdict
+where c.archived_at is null
+  and public.workspace_matches(p_workspace, c.org_id)
+  and (
+    p_before_updated_at is null
+    or c.updated_at < p_before_updated_at
+    or (c.updated_at = p_before_updated_at and c.id > p_before_id)
+  )
+  -- Candidates: four indexable facts. The scalar subqueries become InitPlans,
+  -- so the planner can BitmapOr idx_chats_user, idx_chats_project and the
+  -- primary key instead of walking chats in activity order.
+  and (c.user_id = (select id from actor)
+    or c.project_id = any (array(select id from reachable_projects where role is not null))
+    or c.id = any (array(select chat_id from granted_chats))
+    or c.id = any (array(select item_id from opened_chats)))
+  and verdict.role is not null
+order by c.updated_at desc, c.id asc
+limit case when p_limit is null then null else greatest(1, least(p_limit, 100)) end
+offset greatest(coalesce(p_offset, 0), 0);
 $$;
 
 create or replace function public.review_access_role(
@@ -10329,8 +9718,8 @@ returns setof public.audit_events language sql stable set search_path = public, 
       or public.review_access_role(v.id,v.user_id,v.project_id,v.org_id,p_actor_id::text,p_actor_email) is not null
       or (d.id is not null and (
         public.project_access_role(dp.id,dp.user_id,dp.org_id,p_actor_id::text,p_actor_email) is not null
-        or public.workflow_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
-        or (d.project_id is null and d.workflow_id is null and d.user_id=p_actor_id and d.archived_at is null)
+        or public.skill_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
+        or (d.project_id is null and d.skill_id is null and d.user_id=p_actor_id and d.archived_at is null)
         or public.org_private_document_access(d.org_id,d.id,p_actor_id::text)
       ))
     ) as can_view
@@ -10340,7 +9729,7 @@ returns setof public.audit_events language sql stable set search_path = public, 
     left join public.tabular_reviews v on v.id=a.review_id
     left join public.documents d on d.id=a.document_id
     left join public.projects dp on dp.id=d.project_id
-    left join public.workflows w on w.id=d.workflow_id
+    left join public.skills w on w.id=d.skill_id
     where a.org_id=p_org_id and exists(
       select 1 from public.active_org_members m where m.org_id=p_org_id and m.user_id=p_actor_id and m.role in ('owner','admin')
     )
@@ -10366,8 +9755,8 @@ returns setof public.audit_events language sql stable set search_path = public, 
       or public.review_access_role(v.id,v.user_id,v.project_id,v.org_id,p_actor_id::text,p_actor_email) is not null
       or (d.id is not null and (
         public.project_access_role(dp.id,dp.user_id,dp.org_id,p_actor_id::text,p_actor_email) is not null
-        or public.workflow_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
-        or (d.project_id is null and d.workflow_id is null and d.user_id=p_actor_id and d.archived_at is null)
+        or public.skill_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
+        or (d.project_id is null and d.skill_id is null and d.user_id=p_actor_id and d.archived_at is null)
         or public.org_private_document_access(d.org_id,d.id,p_actor_id::text)
       ))
     ) as can_view
@@ -10377,7 +9766,7 @@ returns setof public.audit_events language sql stable set search_path = public, 
     left join public.tabular_reviews v on v.id=a.review_id and v.org_id=p_org_id and v.archived_at is null
     left join public.documents d on d.id=a.document_id and d.org_id=p_org_id and d.archived_at is null
     left join public.projects dp on dp.id=d.project_id and dp.org_id=p_org_id
-    left join public.workflows w on w.id=d.workflow_id and w.org_id=p_org_id
+    left join public.skills w on w.id=d.skill_id and w.org_id=p_org_id
     left join lateral (
       select jsonb_build_object('kind',item.kind,'item_id',item.item_id,'has_access',
         public.org_private_access_role(p_org_id,item.kind,item.item_id,p_actor_id::text) is not null) as access
@@ -10389,20 +9778,20 @@ returns setof public.audit_events language sql stable set search_path = public, 
         -- the old event. Catalog membership enforces current organization scope.
         and (item.kind,item.item_id::text) = (
           case
-            when a.document_id is not null then case when d.project_id is not null then 'project' when d.workflow_id is not null then 'workflow' else 'document' end
+            when a.document_id is not null then case when d.project_id is not null then 'project' when d.skill_id is not null then 'skill' else 'document' end
             when a.review_id is not null then case when v.project_id is not null then 'project' else 'tabular_review' end
             when a.chat_id is not null then case when c.project_id is not null then 'project' else 'chat' end
             when a.project_id is not null then 'project'
             when a.action in ('org.private_content.opened','org.private_content.closed') then a.detail->>'kind'
-            when a.detail->>'workflow_id' is not null then 'workflow'
+            when a.detail->>'skill_id' is not null then 'skill'
           end,
           case
-            when a.document_id is not null then coalesce(d.project_id,d.workflow_id,d.id)::text
+            when a.document_id is not null then coalesce(d.project_id,d.skill_id,d.id)::text
             when a.review_id is not null then coalesce(v.project_id,v.id)::text
             when a.chat_id is not null then coalesce(c.project_id,c.id)::text
             when a.project_id is not null then p.id::text
             when a.action in ('org.private_content.opened','org.private_content.closed') then a.detail->>'item_id'
-            else a.detail->>'workflow_id'
+            else a.detail->>'skill_id'
           end
         )
     ) private_item on true
@@ -10496,7 +9885,7 @@ begin
     end if;
     -- Sharing writes lock their parent. Lock roots before classifying them.
     perform id from public.projects where org_id=old.org_id order by id for update;
-    perform id from public.workflows where org_id=old.org_id order by id for update;
+    perform id from public.skills where org_id=old.org_id order by id for update;
     perform id from public.chats where org_id=old.org_id order by id for update;
     perform id from public.tabular_reviews where org_id=old.org_id order by id for update;
     perform id from public.documents where org_id=old.org_id order by id for update;
@@ -10512,7 +9901,7 @@ begin
         end if;
         perform public.assign_org_departure_item(old.org_id,item.kind,item.item_id,successor,actor);
       else
-        item_table:=case item.kind when 'project' then 'projects' when 'workflow' then 'workflows'
+        item_table:=case item.kind when 'project' then 'projects' when 'skill' then 'skills'
           when 'chat' then 'chats' when 'tabular_review' then 'tabular_reviews' else 'documents' end;
         if item.kind='document' then
           select coalesce(v.filename,'Untitled document') into item_title from public.documents d
@@ -10540,13 +9929,13 @@ begin
   end if;
   if public.org_is_team(old.org_id) then
     update public.projects set user_id=null where org_id=old.org_id and user_id=old.user_id;
-    update public.workflows set user_id=null where org_id=old.org_id and user_id=old.user_id;
+    update public.skills set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.chats set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.tabular_reviews set user_id=null where org_id=old.org_id and user_id=old.user_id;
     update public.documents set user_id=null where org_id=old.org_id and user_id=old.user_id;
   end if;
   delete from public.project_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
-  delete from public.workflow_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
+  delete from public.skill_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
   delete from public.chat_access_grants g using public.chats c,public.user_profiles p
     where g.chat_id=c.id and c.org_id=old.org_id and p.user_id=old.user_id and g.email=lower(p.email);
   delete from public.tabular_review_access_grants g using public.tabular_reviews r,public.user_profiles p
@@ -10569,8 +9958,8 @@ returns setof public.audit_events language sql stable set search_path = public, 
       or public.review_access_role(v.id,v.user_id,v.project_id,v.org_id,p_actor_id::text,p_actor_email) is not null
       or (d.id is not null and (
         public.project_access_role(dp.id,dp.user_id,dp.org_id,p_actor_id::text,p_actor_email) is not null
-        or public.workflow_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
-        or (d.project_id is null and d.workflow_id is null and d.user_id=p_actor_id and d.archived_at is null)
+        or public.skill_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) is not null
+        or (d.project_id is null and d.skill_id is null and d.user_id=p_actor_id and d.archived_at is null)
         or public.org_private_document_access(d.org_id,d.id,p_actor_id::text)
       ))
     ) as can_view
@@ -10580,7 +9969,7 @@ returns setof public.audit_events language sql stable set search_path = public, 
     left join public.tabular_reviews v on v.id=a.review_id and v.org_id=p_org_id and v.archived_at is null
     left join public.documents d on d.id=a.document_id and d.org_id=p_org_id and d.archived_at is null
     left join public.projects dp on dp.id=d.project_id and dp.org_id=p_org_id
-    left join public.workflows w on w.id=d.workflow_id and w.org_id=p_org_id
+    left join public.skills w on w.id=d.skill_id and w.org_id=p_org_id
     left join lateral (
       select jsonb_build_object('kind',item.kind,'item_id',item.item_id,'has_access',
         public.org_private_access_role(p_org_id,item.kind,item.item_id,p_actor_id::text) is not null) as access
@@ -10592,20 +9981,20 @@ returns setof public.audit_events language sql stable set search_path = public, 
         -- the old event. Catalog membership enforces current organization scope.
         and (item.kind,item.item_id::text) = (
           case
-            when a.document_id is not null then case when d.project_id is not null then 'project' when d.workflow_id is not null then 'workflow' else 'document' end
+            when a.document_id is not null then case when d.project_id is not null then 'project' when d.skill_id is not null then 'skill' else 'document' end
             when a.review_id is not null then case when v.project_id is not null then 'project' else 'tabular_review' end
             when a.chat_id is not null then case when c.project_id is not null then 'project' else 'chat' end
             when a.project_id is not null then 'project'
             when a.action in ('org.private_content.opened','org.private_content.closed') then a.detail->>'kind'
-            when a.detail->>'workflow_id' is not null then 'workflow'
+            when a.detail->>'skill_id' is not null then 'skill'
           end,
           case
-            when a.document_id is not null then coalesce(d.project_id,d.workflow_id,d.id)::text
+            when a.document_id is not null then coalesce(d.project_id,d.skill_id,d.id)::text
             when a.review_id is not null then coalesce(v.project_id,v.id)::text
             when a.chat_id is not null then coalesce(c.project_id,c.id)::text
             when a.project_id is not null then p.id::text
             when a.action in ('org.private_content.opened','org.private_content.closed') then a.detail->>'item_id'
-            else a.detail->>'workflow_id'
+            else a.detail->>'skill_id'
           end
         )
     ) private_item on true
@@ -10659,9 +10048,25 @@ begin
   -- remain bound parameters, including arrays, search patterns and dates.
   candidates:=$query$
     select a.* from public.audit_events a where a.org_id=$1
+      -- Profile matches are resolved once per call: the organization's
+      -- distinct actors (an index seek per actor, as organization_audit_actors
+      -- does), each profile read by its key, instead of a profile probe per
+      -- event or a pass over every profile on the platform.
       and ($4->>'username_pattern' is null or a.user_email ilike $4->>'username_pattern'
-        or exists(select 1 from public.user_profiles profile where profile.user_id=a.user_id
-          and (profile.display_name ilike $4->>'username_pattern' or profile.email ilike $4->>'username_pattern')))
+        or a.user_id = any(array(
+          with recursive actors as (
+            (select e.user_id from public.audit_events e
+              where e.org_id=$1 and e.user_id is not null order by e.user_id limit 1)
+            union all
+            select next_actor.user_id from actors previous cross join lateral (
+              select e.user_id from public.audit_events e
+              where e.org_id=$1 and e.user_id>previous.user_id order by e.user_id limit 1
+            ) next_actor
+          )
+          select profile.user_id from actors cross join lateral (
+            select p.user_id,p.display_name,p.email from public.user_profiles p where p.user_id=actors.user_id offset 0
+          ) profile
+          where profile.display_name ilike $4->>'username_pattern' or profile.email ilike $4->>'username_pattern')))
       and ($4->>'action' is null or a.action=$4->>'action')
       and ($4->>'status' is null or a.status=$4->>'status')
       and ($4->>'surface' is null or a.surface=$4->>'surface')
@@ -10827,12 +10232,20 @@ create or replace function public.backfill_document_text(p_limit integer default
 returns integer language plpgsql security invoker set search_path=public,pg_temp as $$
 declare row record; queued integer := 0;
 begin
+  -- Work starts from the unfinished text rows (partial index). Every live
+  -- version with a source file has a row for its current revision and
+  -- extractor: document_text_changed queues one on insert and on every
+  -- revision change, and 20261101_23 turned versions from before text
+  -- search into pending rows. So no live version is missing a row or has a
+  -- stale one, and "pending or processing" is the whole old work list.
+  -- Bumping extractor_version must turn its outdated rows pending likewise.
   for row in
-    select v.id from public.document_versions v join public.documents d on d.id=v.document_id
-    left join public.document_version_texts t on t.version_id=v.id
-    where v.deleted_at is null and v.storage_path is not null and d.archived_at is null
-      and (t.version_id is null or t.source_revision<>v.text_revision or t.extractor_version<>1
-        or t.status in ('pending','processing') or (p_retry_failed and t.status='failed'))
+    select v.id from public.document_version_texts t
+    join public.document_versions v on v.id=t.version_id
+    join public.documents d on d.id=v.document_id
+    where t.status <> 'ready'
+      and (t.status in ('pending','processing') or (p_retry_failed and t.status='failed'))
+      and v.deleted_at is null and v.storage_path is not null and d.archived_at is null
       and not exists(select 1 from public.db_jobs j where j.dedupe_key='document.text:'||v.id||':'||v.text_revision
         and j.status in ('pending','running'))
     order by (v.id=d.current_version_id) desc, v.id
@@ -10865,13 +10278,13 @@ create or replace function public.document_text_access(p_document_id uuid,p_user
 returns boolean language sql stable set search_path=public,pg_temp as $$
   select exists(select 1 from public.documents d
     left join public.projects p on p.id=d.project_id
-    left join public.workflows w on w.id=d.workflow_id
+    left join public.skills w on w.id=d.skill_id
     where d.id=p_document_id and d.archived_at is null and public.org_is_active(d.org_id)
       and case
         when d.project_id is not null then public.project_access_role(p.id,p.user_id,p.org_id,p_user_id,p_user_email) is not null
-        when d.workflow_id is not null then public.workflow_access_role(w.id,w.user_id,w.org_id,p_user_id,p_user_email) is not null
+        when d.skill_id is not null then public.skill_access_role(w.id,w.user_id,w.org_id,p_user_id,p_user_email) is not null
         else (d.user_id::text=p_user_id and (d.org_id is null or exists(
-          select 1 from public.org_members m where m.org_id=d.org_id and m.user_id::text=p_user_id)))
+          select 1 from public.org_members m where m.org_id=d.org_id and m.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end))))
           or public.org_private_document_access(d.org_id,d.id,p_user_id)
       end);
 $$;
@@ -10902,8 +10315,8 @@ begin
       and public.workspace_matches(coalesce(p_workspace,'personal'),d.org_id)
       and case p_scope
         when 'project' then d.project_id=p_project_id
-        when 'library' then d.project_id is null and d.workflow_id is null and d.library_kind='file' and d.user_id::text=p_user_id
-        when 'templates' then d.project_id is null and d.workflow_id is null and d.library_kind='template' and d.user_id::text=p_user_id
+        when 'library' then d.project_id is null and d.skill_id is null and d.library_kind='file' and d.user_id::text=p_user_id
+        when 'templates' then d.project_id is null and d.skill_id is null and d.library_kind='template' and d.user_id::text=p_user_id
         when 'document' then d.id=p_document_id
         else false end
       and public.document_text_access(d.id,p_user_id,p_user_email)
@@ -10959,6 +10372,2300 @@ grant execute on function public.queue_document_text(uuid,boolean),public.backfi
 
 -- Queue only a bounded first batch. The maintenance sweep resumes the rest.
 select public.backfill_document_text(100,false);
+
+-- Migration date: 2026-10-30
+-- Cleanup must locate surviving references by key, not scan every live version.
+create index if not exists document_versions_storage_path_idx
+  on public.document_versions(storage_path) where deleted_at is null and storage_path is not null;
+create index if not exists document_versions_pdf_storage_path_idx
+  on public.document_versions(pdf_storage_path) where deleted_at is null and pdf_storage_path is not null;
+
+-- Migration date: 2026-10-30
+create or replace function public.organization_audit_actors(
+  p_org_id uuid, p_actor_id uuid, p_search text default '',
+  p_offset integer default 0, p_limit integer default 21
+)
+returns table(user_id uuid, email text, display_name text, profile_photo text)
+language sql stable set search_path = public, pg_temp as $$
+  -- Seek to the next distinct actor using the leading (org_id,user_id)
+  -- index columns. DISTINCT ON would read every historical event first.
+  with recursive actors as (
+    (select a.user_id, a.user_email
+     from public.audit_events a
+     where a.org_id=p_org_id and a.user_id is not null and exists (
+       select 1 from public.active_org_members m
+       where m.org_id=p_org_id and m.user_id=p_actor_id and m.role in ('owner','admin')
+     )
+     order by a.user_id,a.created_at desc,a.id desc limit 1)
+    union all
+    select next_actor.user_id,next_actor.user_email
+    from actors previous
+    cross join lateral (
+      select a.user_id,a.user_email from public.audit_events a
+      where a.org_id=p_org_id and a.user_id>previous.user_id
+      order by a.user_id,a.created_at desc,a.id desc limit 1
+    ) next_actor
+  ), identities as (
+    select a.user_id, coalesce(nullif(btrim(p.email), ''), a.user_email) as email,
+      nullif(btrim(p.display_name), '') as display_name, p.profile_photo,
+      a.user_email as recorded_email
+    from actors a left join public.user_profiles p on p.user_id = a.user_id
+  )
+  select i.user_id, i.email, i.display_name, i.profile_photo from identities i
+  where strpos(lower(coalesce(i.display_name, '')), lower(left(coalesce(p_search, ''), 200))) > 0
+    or strpos(lower(coalesce(i.email, '')), lower(left(coalesce(p_search, ''), 200))) > 0
+    or strpos(lower(coalesce(i.recorded_email, '')), lower(left(coalesce(p_search, ''), 200))) > 0
+  order by lower(coalesce(i.display_name, i.email, i.user_id::text)), i.user_id
+  limit greatest(0, least(coalesce(p_limit, 21), 51))
+  offset greatest(0, coalesce(p_offset, 0));
+$$;
+
+-- Migration date: 2026-11-01
+-- The reverse of org_item_document_ids: the chats and reviews whose stored
+-- references name one document, each with its project. Same reference
+-- shapes, matched exactly: a chat message files[] object whose document_id
+-- is the document's canonical text; a review document_ids array string,
+-- object key or scalar string; a review row or row source by document_id.
+create or replace function public.document_referencing_items(p_document_id uuid)
+returns table(kind text,item_id uuid,project_id uuid) language sql stable set search_path=public as $$
+  with refs as (
+    select 'chat'::text kind,m.chat_id item_id from public.chat_messages m
+      where m.files @> jsonb_build_array(jsonb_build_object('document_id',p_document_id::text))
+    union select 'tabular_review',r.id from public.tabular_reviews r where r.document_ids ? p_document_id::text
+    union select 'tabular_review',row.review_id from public.tabular_review_rows row where row.document_id=p_document_id
+    union select 'tabular_review',row.review_id from public.tabular_review_row_sources source
+      join public.tabular_review_rows row on row.id=source.row_id where source.document_id=p_document_id
+  )
+  select refs.kind,refs.item_id,case refs.kind when 'chat' then c.project_id else r.project_id end
+  from refs
+  left join public.chats c on refs.kind='chat' and c.id=refs.item_id
+  left join public.tabular_reviews r on refs.kind='tabular_review' and r.id=refs.item_id;
+$$;
+revoke all on function public.document_referencing_items(uuid) from public,anon,authenticated;
+grant execute on function public.document_referencing_items(uuid) to service_role;
+
+-- Migration date: 2026-10-30
+-- A keyed catalogue lookup. Keep the listing function for actual listings;
+-- permission checks need at most one current item, not an entire organization.
+create or replace function public.org_private_content_item(p_org_id uuid,p_kind text,p_item_id uuid)
+returns table(kind text,item_id uuid,title text,user_id uuid)
+language sql stable set search_path=public,pg_temp as $$
+  select 'project',p.id,p.name,p.user_id from public.projects p
+    where p_kind='project' and p.id=p_item_id and p.org_id=p_org_id and p.archived_at is null and p.visibility='private'
+  union all select 'skill',w.id,w.title,w.user_id from public.skills w
+    where p_kind='skill' and w.id=p_item_id and w.org_id=p_org_id and w.archived_at is null and w.visibility='private'
+  union all select 'chat',c.id,c.title,c.user_id from public.chats c
+    where p_kind='chat' and c.id=p_item_id and c.org_id=p_org_id and c.archived_at is null and c.project_id is null
+  union all select 'tabular_review',r.id,r.title,r.user_id from public.tabular_reviews r
+    where p_kind='tabular_review' and r.id=p_item_id and r.org_id=p_org_id and r.archived_at is null and r.project_id is null
+  union all select 'document',d.id,coalesce(v.filename,'Untitled document'),d.user_id
+    from public.documents d left join public.document_versions v on v.id=d.current_version_id and v.deleted_at is null
+    where p_kind='document' and d.id=p_item_id and d.org_id=p_org_id and d.archived_at is null and d.project_id is null and d.skill_id is null;
+$$;
+revoke all on function public.org_private_content_item(uuid,text,uuid) from public,anon,authenticated;
+grant execute on function public.org_private_content_item(uuid,text,uuid) to service_role;
+
+create or replace function public.org_private_access_role(p_org_id uuid,p_kind text,p_item_id uuid,p_user_id text)
+returns text language sql stable set search_path=public,pg_temp as $$
+  select 'viewer'::text where exists (
+    select 1 from public.org_private_content_access a
+    join public.org_private_content_item(p_org_id,a.kind,a.item_id) item on item.kind=a.kind and item.item_id=a.item_id
+    where a.org_id=p_org_id and a.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end) and a.kind=p_kind and a.item_id=p_item_id
+      and public.can_access_org_private_content(p_org_id,a.user_id)
+  );
+$$;
+
+create or replace function public.org_private_document_access(p_org_id uuid,p_document_id uuid,p_user_id text)
+returns boolean language sql stable set search_path=public,pg_temp as $$
+  -- Anchored on the document: the items that can carry it (its project or
+  -- skill, the chats/reviews referencing it and their projects) are
+  -- looked up by key, then matched against the caller's opened items by
+  -- primary key. Same answer as testing the document against every opened
+  -- item's full org_item_document_ids list.
+  select exists(select 1 from public.documents d where d.id=p_document_id and d.org_id=p_org_id
+    and d.archived_at is null and (
+      public.org_private_access_role(p_org_id,'document',d.id,p_user_id) is not null
+      or exists(select 1 from (
+          select 'project'::text kind,d.project_id item_id
+          union all select 'skill',d.skill_id
+          union all select ref.kind,ref.item_id from public.document_referencing_items(d.id) ref
+          union all select 'project',ref.project_id from public.document_referencing_items(d.id) ref
+        ) holder
+        join public.org_private_content_access a on a.org_id=p_org_id
+          and a.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+          and a.kind=holder.kind and a.item_id=holder.item_id
+        join public.org_private_content_item(p_org_id,a.kind,a.item_id) item on item.kind=a.kind and item.item_id=a.item_id
+        where public.can_access_org_private_content(p_org_id,a.user_id))
+    ));
+$$;
+
+create or replace function public.list_org_private_content_access(p_org_ids uuid[],p_user_id text,p_offset integer default 0)
+returns table(kind text,item_id uuid) language sql stable set search_path=public,pg_temp as $$
+  select a.kind,a.item_id from public.org_private_content_access a
+    join lateral public.org_private_content_item(a.org_id,a.kind,a.item_id) item on item.kind=a.kind and item.item_id=a.item_id
+    where a.org_id=any(p_org_ids) and a.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+      and public.can_access_org_private_content(a.org_id,a.user_id)
+    order by a.org_id,a.kind,a.item_id limit 500 offset greatest(0,p_offset);
+$$;
+
+-- Migration date: 2026-10-30
+-- Walk forward from the item to its references, then verify existence by PK.
+-- Never enumerate unrelated platform documents to ask whether each is linked.
+create or replace function public.org_item_document_ids(p_kind text,p_item_id uuid)
+returns table(document_id uuid) language sql stable set search_path=public as $$
+  with item_chats as materialized (
+    select c.id from public.chats c where p_kind='project' and c.project_id=p_item_id
+    union all select p_item_id where p_kind='chat'
+  ), item_reviews as materialized (
+    select r.id,r.document_ids from public.tabular_reviews r
+    where (p_kind='project' and r.project_id=p_item_id) or (p_kind='tabular_review' and r.id=p_item_id)
+  ), references_raw as (
+    select d.id::text id from public.documents d where p_kind='project' and d.project_id=p_item_id
+    union all select d.id::text from public.documents d where p_kind='skill' and d.skill_id=p_item_id
+    union all select f.value->>'document_id'
+      from item_chats c join public.chat_messages m on m.chat_id=c.id
+      cross join lateral jsonb_array_elements(case when jsonb_typeof(m.files)='array' then m.files else '[]'::jsonb end) f
+      where jsonb_typeof(f.value->'document_id')='string'
+    union all select value #>> '{}' from item_reviews r
+      cross join lateral jsonb_array_elements(case when jsonb_typeof(r.document_ids)='array' then r.document_ids else '[]'::jsonb end) j(value)
+      where jsonb_typeof(value)='string'
+    -- The historical ? predicate also recognized object keys and a scalar
+    -- string. Preserve those legacy shapes without accepting malformed UUIDs.
+    union all select key from item_reviews r cross join lateral jsonb_object_keys(
+      case when jsonb_typeof(r.document_ids)='object' then r.document_ids else '{}'::jsonb end) j(key)
+    union all select r.document_ids #>> '{}' from item_reviews r where jsonb_typeof(r.document_ids)='string'
+    union all select row.document_id::text from item_reviews r join public.tabular_review_rows row on row.review_id=r.id
+    union all select source.document_id::text from item_reviews r join public.tabular_review_rows row on row.review_id=r.id
+      join public.tabular_review_row_sources source on source.row_id=row.id
+  ), reference_ids as (
+    select distinct case when id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then id::uuid end id
+    from references_raw
+  )
+  select d.id from reference_ids ref
+  cross join lateral (
+    select existing.id from public.documents existing where existing.id=ref.id offset 0
+  ) d;
+$$;
+
+create or replace function public.org_members_departure_items(p_org_id uuid,p_user_ids uuid[])
+returns table(kind text,item_id uuid,title text,disposition text)
+language sql stable set search_path = public as $$
+  with roots as (
+select 'project'::text kind,item.id item_id,
+    case when item.visibility='organization' then item.name else null::text end title,
+    case when (item.visibility='organization' or exists (select 1 from public.project_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.project_id=item.id and g.role in ('owner','editor','viewer') and not (holder.user_id = any(p_user_ids)))) then 'transfer' else 'archive' end disposition
+  from public.projects item where item.id in (
+      -- Only items a departing member created or co-owns can be roots; the
+      -- conditions below are evaluated for those, not every org project.
+      -- Per departing member, a lookup by creator (user_id index); the
+      -- organization is checked on the few rows found, never scanned.
+      select p.id from unnest(p_user_ids) leaver(id)
+        cross join lateral (select own.id,own.org_id from public.projects own where own.user_id=leaver.id offset 0) p
+        where p.org_id=p_org_id
+      union select g.project_id from unnest(p_user_ids) leaver(id) join public.project_org_access_overrides g on g.user_id=leaver.id
+        join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id
+        where g.role='owner')
+    and item.org_id=p_org_id and item.archived_at is null
+
+    and (item.user_id=any(p_user_ids) or exists (select 1 from public.project_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.project_id=item.id and g.role='owner' and holder.user_id = any(p_user_ids)))
+    and not exists (select 1 from public.org_members m where m.org_id=p_org_id and m.user_id=item.user_id and not(m.user_id=any(p_user_ids)))
+    and not exists (select 1 from public.project_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.project_id=item.id and g.role='owner' and not (holder.user_id = any(p_user_ids)))
+ union all
+select 'skill'::text kind,item.id item_id,
+    case when item.visibility='organization' then item.title else null::text end title,
+    case when (item.visibility='organization' or exists (select 1 from public.skill_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.skill_id=item.id and g.role in ('owner','editor','viewer') and not (holder.user_id = any(p_user_ids)))) then 'transfer' else 'archive' end disposition
+  from public.skills item where item.id in (
+      select w.id from unnest(p_user_ids) leaver(id)
+        cross join lateral (select own.id,own.org_id from public.skills own where own.user_id=leaver.id offset 0) w
+        where w.org_id=p_org_id
+      union select g.skill_id from unnest(p_user_ids) leaver(id) join public.skill_org_access_overrides g on g.user_id=leaver.id
+        join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id
+        where g.role='owner')
+    and item.org_id=p_org_id and item.archived_at is null
+
+    and (item.user_id=any(p_user_ids) or exists (select 1 from public.skill_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.skill_id=item.id and g.role='owner' and holder.user_id = any(p_user_ids)))
+    and not exists (select 1 from public.org_members m where m.org_id=p_org_id and m.user_id=item.user_id and not(m.user_id=any(p_user_ids)))
+    and not exists (select 1 from public.skill_org_access_overrides g join public.org_members holder on holder.user_id=g.user_id and holder.org_id=p_org_id where g.skill_id=item.id and g.role='owner' and not (holder.user_id = any(p_user_ids)))
+ union all
+select 'chat'::text kind,item.id item_id,
+    null::text title,
+    case when (exists (select 1 from public.chat_access_grants g join public.user_profiles profile on lower(profile.email)=g.email and profile.email is not null and btrim(profile.email)<>'' join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id where g.chat_id=item.id and g.role in ('owner','editor','viewer') and not (holder.user_id = any(p_user_ids)))) then 'transfer' else 'archive' end disposition
+  from public.chats item where item.id in (
+      select c.id from unnest(p_user_ids) leaver(id)
+        cross join lateral (select own.id,own.org_id from public.chats own where own.user_id=leaver.id offset 0) c
+        where c.org_id=p_org_id
+      union select g.chat_id from unnest(p_user_ids) leaver(id) join public.user_profiles profile on profile.user_id=leaver.id
+        join public.chat_access_grants g on g.email=lower(profile.email)
+        join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id
+        where profile.email is not null and btrim(profile.email)<>'' and g.role='owner')
+    and item.org_id=p_org_id and item.archived_at is null
+    and item.project_id is null
+    and (item.user_id=any(p_user_ids) or exists (select 1 from public.chat_access_grants g join public.user_profiles profile on lower(profile.email)=g.email and profile.email is not null and btrim(profile.email)<>'' join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id where g.chat_id=item.id and g.role='owner' and holder.user_id = any(p_user_ids)))
+    and not exists (select 1 from public.org_members m where m.org_id=p_org_id and m.user_id=item.user_id and not(m.user_id=any(p_user_ids)))
+    and not exists (select 1 from public.chat_access_grants g join public.user_profiles profile on lower(profile.email)=g.email and profile.email is not null and btrim(profile.email)<>'' join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id where g.chat_id=item.id and g.role='owner' and not (holder.user_id = any(p_user_ids)))
+ union all
+select 'tabular_review'::text kind,item.id item_id,
+    null::text title,
+    case when (exists (select 1 from public.tabular_review_access_grants g join public.user_profiles profile on lower(profile.email)=g.email and profile.email is not null and btrim(profile.email)<>'' join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id where g.tabular_review_id=item.id and g.role in ('owner','editor','viewer') and not (holder.user_id = any(p_user_ids)))) then 'transfer' else 'archive' end disposition
+  from public.tabular_reviews item where item.id in (
+      select r.id from unnest(p_user_ids) leaver(id)
+        cross join lateral (select own.id,own.org_id from public.tabular_reviews own where own.user_id=leaver.id offset 0) r
+        where r.org_id=p_org_id
+      union select g.tabular_review_id from unnest(p_user_ids) leaver(id) join public.user_profiles profile on profile.user_id=leaver.id
+        join public.tabular_review_access_grants g on g.email=lower(profile.email)
+        join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id
+        where profile.email is not null and btrim(profile.email)<>'' and g.role='owner')
+    and item.org_id=p_org_id and item.archived_at is null
+    and item.project_id is null
+    and (item.user_id=any(p_user_ids) or exists (select 1 from public.tabular_review_access_grants g join public.user_profiles profile on lower(profile.email)=g.email and profile.email is not null and btrim(profile.email)<>'' join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id where g.tabular_review_id=item.id and g.role='owner' and holder.user_id = any(p_user_ids)))
+    and not exists (select 1 from public.org_members m where m.org_id=p_org_id and m.user_id=item.user_id and not(m.user_id=any(p_user_ids)))
+    and not exists (select 1 from public.tabular_review_access_grants g join public.user_profiles profile on lower(profile.email)=g.email and profile.email is not null and btrim(profile.email)<>'' join public.org_members holder on holder.user_id=profile.user_id and holder.org_id=p_org_id where g.tabular_review_id=item.id and g.role='owner' and not (holder.user_id = any(p_user_ids)))
+  ), retained_documents as materialized (
+    -- Start from the departing members' standalone documents (few) and look
+    -- up who references each one, instead of expanding every chat message
+    -- and review row in the organization. A reference counts when its chat
+    -- or review is retained: live in this org, its project not archived, and
+    -- neither it nor its project archived by this departure.
+    select distinct d.id document_id
+    from public.documents d
+    cross join lateral public.document_referencing_items(d.id) ref
+    left join public.chats c on ref.kind='chat' and c.id=ref.item_id
+    left join public.tabular_reviews tr on ref.kind='tabular_review' and tr.id=ref.item_id
+    where d.org_id=p_org_id and d.user_id=any(p_user_ids)
+      and d.project_id is null and d.skill_id is null and d.archived_at is null
+      and case ref.kind when 'chat' then c.org_id=p_org_id and c.archived_at is null
+        else tr.org_id=p_org_id and tr.archived_at is null end
+      and not exists(select 1 from public.projects p where p.id=ref.project_id and p.archived_at is not null)
+      and not exists(select 1 from roots r where r.kind=ref.kind and r.item_id=ref.item_id and r.disposition='archive')
+      and (ref.project_id is null or not exists(select 1 from roots r where r.kind='project' and r.item_id=ref.project_id and r.disposition='archive'))
+  ), documents as (
+    select 'document'::text kind,d.id item_id,null::text title,
+      case when d.id in (select document_id from retained_documents) then 'transfer' else 'archive' end disposition
+    from public.documents d where d.org_id=p_org_id and d.user_id=any(p_user_ids)
+      and d.project_id is null and d.skill_id is null and d.archived_at is null
+  ) select * from roots union all select * from documents;
+$$;
+
+-- Migration date: 2026-10-30
+-- Candidate ids are a union of indexed ownership/membership/grant lookups.
+-- The final access ladder is still authoritative; candidates only avoid
+-- asking it about projects that cannot possibly be visible to this actor.
+create index if not exists org_private_content_access_actor_kind_idx
+  on public.org_private_content_access(user_id,kind,org_id,item_id);
+create or replace function public.project_list_access(p_user_id text,p_user_email text,p_workspace text default null)
+returns table(project_id uuid,role text) language sql stable set search_path=public,pg_temp as $$
+  with actor as materialized (
+    select case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end id,
+      nullif(lower(p_user_email),'') email
+  ), candidates as materialized (
+    select p.id from public.projects p where p.user_id=(select id from actor)
+    -- Membership alone reaches only what the ladder can grant a member:
+    -- public projects for everyone, every project for an org Owner (private
+    -- and ownerless ones), and per-member overrides. Another member's private
+    -- project is never a candidate unless one of those facts holds.
+    union select p.id from public.org_members m join public.projects p on p.org_id=m.org_id and p.visibility='organization' where m.user_id=(select id from actor)
+    union select p.id from public.org_members m join public.projects p on p.org_id=m.org_id where m.user_id=(select id from actor) and m.role='owner'
+    union select o.project_id from public.project_org_access_overrides o where o.user_id=(select id from actor)
+    union select g.project_id from public.project_access_grants g where g.email=(select email from actor)
+    union select a.item_id from public.org_private_content_access a where a.user_id=(select id from actor) and a.kind='project'
+  ), verdicts as materialized (
+    select p.id,public.project_access_role(p.id,p.user_id,p.org_id,p_user_id,p_user_email) role
+    from candidates c cross join lateral (select item.* from public.projects item where item.id=c.id offset 0) p
+    where case when p_workspace is null then true when p_workspace='personal' then p.org_id is null else p.org_id=p_workspace::uuid end
+  ) select id,role from verdicts where role is not null;
+$$;
+revoke all on function public.project_list_access(text,text,text) from public,anon,authenticated;
+grant execute on function public.project_list_access(text,text,text) to service_role;
+
+create or replace function public.get_projects_overview(
+  p_user_id text,
+  p_user_email text default null
+)
+returns table (
+  id uuid,
+  user_id text,
+  org_id uuid,
+  access_scope text,
+  organization_name text,
+  name text,
+  cm_number text,
+  practice text,
+  created_at timestamptz,
+  updated_at timestamptz,
+  is_owner boolean,
+  owner_display_name text,
+  owner_email text,
+  access_role text,
+  document_count integer,
+  chat_count integer,
+  review_count integer
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with visible_projects as (
+    select p.*, access.role as list_access_role
+    from public.project_list_access(p_user_id,p_user_email,null) access
+    join public.projects p on p.id=access.project_id
+    where true
+  ),
+  document_counts as (
+    select d.project_id, count(*)::integer as document_count
+    from public.documents d
+    where d.project_id in (select vp.id from visible_projects vp)
+    group by d.project_id
+  ),
+  chat_counts as (
+    select c.project_id, count(*)::integer as chat_count
+    from public.chats c
+    where c.project_id in (select vp.id from visible_projects vp)
+    group by c.project_id
+  ),
+  review_counts as (
+    select tr.project_id, count(*)::integer as review_count
+    from public.tabular_reviews tr
+    where tr.project_id in (select vp.id from visible_projects vp)
+    group by tr.project_id
+  )
+  select
+    vp.id,
+    vp.user_id::text as user_id,
+    vp.org_id,
+    public.project_access_scope(vp.id, vp.org_id, vp.visibility) as access_scope,
+    (
+      select nullif(trim(o.name), '')
+      from public.organizations o
+      where o.id = vp.org_id
+    ) as organization_name,
+    vp.name,
+    vp.cm_number,
+    vp.practice,
+    vp.created_at,
+    vp.updated_at,
+    coalesce(vp.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end), false) as is_owner,
+    nullif(trim(up.display_name), '') as owner_display_name,
+    -- Populated at last. The column has always been declared and always
+    -- returned NULL, so the UI's "ask the project admin" line had no address
+    -- to render and silently collapsed to nothing.
+    up.email as owner_email,
+    vp.list_access_role as access_role,
+    coalesce(dc.document_count, 0) as document_count,
+    coalesce(cc.chat_count, 0) as chat_count,
+    coalesce(rc.review_count, 0) as review_count
+  from visible_projects vp
+  left join public.user_profiles up
+    on up.user_id = vp.user_id
+  left join document_counts dc
+    on dc.project_id = vp.id
+  left join chat_counts cc
+    on cc.project_id = vp.id
+  left join review_counts rc
+    on rc.project_id = vp.id
+  order by vp.created_at desc;
+$$;
+
+drop function if exists public.get_projects_overview(text,text,text,integer,integer,text,text,text,text,text,text);
+create or replace function public.get_projects_overview(
+  p_user_id text,
+  p_user_email text,
+  p_scope text,
+  p_limit integer,
+  p_offset integer,
+  p_search_term text,
+  p_sort_key text,
+  p_sort_direction text,
+  p_practice text,
+  p_owner_user_id text,
+  p_workspace text default null,
+  p_participating_only boolean default false
+)
+returns table (
+  id uuid,
+  user_id text,
+  org_id uuid,
+  access_scope text,
+  organization_name text,
+  name text,
+  cm_number text,
+  practice text,
+  created_at timestamptz,
+  updated_at timestamptz,
+  is_owner boolean,
+  owner_display_name text,
+  owner_email text,
+  access_role text,
+  document_count integer,
+  chat_count integer,
+  review_count integer
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with visible_projects as (
+    select p.*, access.role as list_access_role
+    from public.project_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.projects p on p.id=access.project_id
+    where (
+        p_participating_only is not true
+        or p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+        or (p.org_id is null and exists (
+          select 1 from public.project_access_grants participation
+          where participation.project_id=p.id and participation.email=lower(trim(p_user_email))
+        ))
+        or (p.org_id is not null and exists (
+          select 1 from public.project_org_access_overrides participation
+          where participation.project_id=p.id
+            and participation.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+            and participation.role in ('owner','editor','viewer')
+        ))
+      )
+      and public.workspace_matches(p_workspace, p.org_id)
+      and (
+        coalesce(p_scope, 'all') = 'all'
+        or (p_scope = 'mine' and p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end))
+        or (p_scope = 'shared' and (p.user_id is null or p.user_id::text <> p_user_id))
+        or (
+          p_scope = 'collaborative'
+          and (
+            p.user_id is null
+            or p.user_id::text <> p_user_id
+            or public.project_access_scope(p.id, p.org_id, p.visibility) <> 'private'
+          )
+        )
+        or (
+          p_scope = 'private'
+          and p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+          and public.project_access_scope(p.id, p.org_id, p.visibility) = 'private'
+        )
+        -- The Public and Private tabs: public is open to the whole
+        -- organization; everything else, shared with individuals or not, is
+        -- private.
+        or (
+          p_scope = 'public'
+          and public.project_access_scope(p.id, p.org_id, p.visibility) = 'organization'
+        )
+        or (
+          p_scope = 'nonpublic'
+          and public.project_access_scope(p.id, p.org_id, p.visibility) <> 'organization'
+        )
+      )
+      and (
+        p_search_term is null
+        or p_search_term = ''
+        or lower(coalesce(p.name, '')) like
+          '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+          escape '\'
+        or lower(coalesce(p.cm_number, '')) like
+          '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+          escape '\'
+        or lower(coalesce(p.practice, '')) like
+          '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+          escape '\'
+      )
+      and (p_practice is null or p.practice = p_practice)
+      and (p_owner_user_id is null or p.user_id = (case when p_owner_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_owner_user_id::uuid end))
+  ),
+  -- Page first. Counts are computed for every visible project only when the
+  -- caller sorts by one (it orders the whole list); otherwise only for the
+  -- page's rows. CASE evaluates a count subquery only when its key is chosen.
+  page as materialized (
+    select * from (
+      select vp.*,
+        case when p_sort_key = 'files' then (select count(*)::integer from public.documents d where d.project_id = vp.id) end as sort_document_count,
+        case when p_sort_key = 'chats' then (select count(*)::integer from public.chats c where c.project_id = vp.id) end as sort_chat_count,
+        case when p_sort_key = 'reviews' then (select count(*)::integer from public.tabular_reviews tr where tr.project_id = vp.id) end as sort_review_count
+      from visible_projects vp
+    ) vp
+    order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vp.name, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vp.name, '')) else null end desc,
+    case when p_sort_key = 'cm' and p_sort_direction = 'asc' then lower(coalesce(vp.cm_number, '')) else null end asc,
+    case when p_sort_key = 'cm' and p_sort_direction = 'desc' then lower(coalesce(vp.cm_number, '')) else null end desc,
+    case when p_sort_key = 'files' and p_sort_direction = 'asc' then vp.sort_document_count else null end asc,
+    case when p_sort_key = 'files' and p_sort_direction = 'desc' then vp.sort_document_count else null end desc,
+    case when p_sort_key = 'chats' and p_sort_direction = 'asc' then vp.sort_chat_count else null end asc,
+    case when p_sort_key = 'chats' and p_sort_direction = 'desc' then vp.sort_chat_count else null end desc,
+    case when p_sort_key = 'reviews' and p_sort_direction = 'asc' then vp.sort_review_count else null end asc,
+    case when p_sort_key = 'reviews' and p_sort_direction = 'desc' then vp.sort_review_count else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vp.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vp.created_at else null end desc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then vp.updated_at else null end asc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then vp.updated_at else null end desc,
+    vp.created_at desc,
+    vp.id asc
+    limit greatest(coalesce(p_limit, 20), 1)
+    offset greatest(coalesce(p_offset, 0), 0)
+  )
+  select
+    vp.id,
+    vp.user_id::text as user_id,
+    vp.org_id,
+    public.project_access_scope(vp.id, vp.org_id, vp.visibility) as access_scope,
+    (
+      select nullif(trim(o.name), '')
+      from public.organizations o
+      where o.id = vp.org_id
+    ) as organization_name,
+    vp.name,
+    vp.cm_number,
+    vp.practice,
+    vp.created_at,
+    vp.updated_at,
+    coalesce(vp.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end), false) as is_owner,
+    nullif(trim(up.display_name), '') as owner_display_name,
+    -- Populated at last. The column has always been declared and always
+    -- returned NULL, so the UI's "ask the project admin" line had no address
+    -- to render and silently collapsed to nothing.
+    up.email as owner_email,
+    vp.list_access_role as access_role,
+    coalesce(vp.sort_document_count, (select count(*)::integer from public.documents d where d.project_id = vp.id)) as document_count,
+    coalesce(vp.sort_chat_count, (select count(*)::integer from public.chats c where c.project_id = vp.id)) as chat_count,
+    coalesce(vp.sort_review_count, (select count(*)::integer from public.tabular_reviews tr where tr.project_id = vp.id)) as review_count
+  from page vp
+  left join public.user_profiles up
+    on up.user_id = vp.user_id
+  order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vp.name, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vp.name, '')) else null end desc,
+    case when p_sort_key = 'cm' and p_sort_direction = 'asc' then lower(coalesce(vp.cm_number, '')) else null end asc,
+    case when p_sort_key = 'cm' and p_sort_direction = 'desc' then lower(coalesce(vp.cm_number, '')) else null end desc,
+    case when p_sort_key = 'files' and p_sort_direction = 'asc' then vp.sort_document_count else null end asc,
+    case when p_sort_key = 'files' and p_sort_direction = 'desc' then vp.sort_document_count else null end desc,
+    case when p_sort_key = 'chats' and p_sort_direction = 'asc' then vp.sort_chat_count else null end asc,
+    case when p_sort_key = 'chats' and p_sort_direction = 'desc' then vp.sort_chat_count else null end desc,
+    case when p_sort_key = 'reviews' and p_sort_direction = 'asc' then vp.sort_review_count else null end asc,
+    case when p_sort_key = 'reviews' and p_sort_direction = 'desc' then vp.sort_review_count else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vp.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vp.created_at else null end desc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then vp.updated_at else null end asc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then vp.updated_at else null end desc,
+    vp.created_at desc,
+    vp.id asc;
+$$;
+revoke all on function public.get_projects_overview(text,text,text,integer,integer,text,text,text,text,text,text,boolean) from public,anon,authenticated;
+grant execute on function public.get_projects_overview(text,text,text,integer,integer,text,text,text,text,text,text,boolean) to service_role;
+
+
+create or replace function public.get_project_ids_overview(
+  p_user_id text,
+  p_user_email text,
+  p_scope text,
+  p_search_term text,
+  p_practice text,
+  p_owner_user_id text,
+  p_limit integer,
+  p_offset integer,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select p.id, p.user_id::text as user_id
+  from public.project_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.projects p on p.id=access.project_id
+  where true
+    and public.workspace_matches(p_workspace, p.org_id)
+    and (
+      coalesce(p_scope, 'all') = 'all'
+      or (p_scope = 'mine' and p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end))
+      or (p_scope = 'shared' and (p.user_id is null or p.user_id::text <> p_user_id))
+      or (
+        p_scope = 'collaborative'
+        and (
+          p.user_id is null
+          or p.user_id::text <> p_user_id
+          or public.project_access_scope(p.id, p.org_id, p.visibility) <> 'private'
+        )
+      )
+      or (
+        p_scope = 'private'
+        and p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+        and public.project_access_scope(p.id, p.org_id, p.visibility) = 'private'
+      )
+      -- The Public and Private tabs: public is open to the whole
+      -- organization; everything else, shared with individuals or not, is
+      -- private.
+      or (
+        p_scope = 'public'
+        and public.project_access_scope(p.id, p.org_id, p.visibility) = 'organization'
+      )
+      or (
+        p_scope = 'nonpublic'
+        and public.project_access_scope(p.id, p.org_id, p.visibility) <> 'organization'
+      )
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(coalesce(p.name, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+      or lower(coalesce(p.cm_number, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+      or lower(coalesce(p.practice, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (p_practice is null or p.practice = p_practice)
+    and (p_owner_user_id is null or p.user_id = (case when p_owner_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_owner_user_id::uuid end))
+  order by p.created_at desc, p.id asc
+  limit greatest(coalesce(p_limit, 1000), 1)
+  offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+create or replace function public.get_project_filter_options(
+  p_user_id text,
+  p_user_email text default null,
+  p_workspace text default null
+)
+returns table (practices text[], owners jsonb)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with visible_projects as (
+    select p.user_id, nullif(trim(p.practice), '') as practice
+    from public.project_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.projects p on p.id=access.project_id
+    where true
+      and public.workspace_matches(p_workspace, p.org_id)
+  ),
+  distinct_owners as (
+    -- NULL is not an owner. A project whose creator's account was deleted
+    -- carries user_id = NULL (on delete set null), and emitting it here put
+    -- an option with value null in the owner dropdown -- selecting which made
+    -- `p_owner_user_id is null or ...` true for EVERY row, so the filter
+    -- silently turned itself off instead of filtering.
+    select distinct vp.user_id
+    from visible_projects vp
+    where vp.user_id is not null
+  ),
+  owner_options as (
+    select
+      o.user_id,
+      case
+        when o.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end) then 'Me'
+        else coalesce(
+          nullif(trim(up.display_name), ''),
+          nullif(trim(up.email), ''),
+          'Shared'
+        )
+      end as label
+    from distinct_owners o
+    left join public.user_profiles up
+      on up.user_id = o.user_id
+  )
+  select
+    coalesce(
+      (select array_agg(distinct practice order by practice)
+       from visible_projects
+       where practice is not null),
+      array[]::text[]
+    ) as practices,
+    coalesce(
+      (select jsonb_agg(
+          jsonb_build_object('value', user_id, 'label', label)
+          order by label, user_id
+       ) from owner_options),
+      '[]'::jsonb
+    ) as owners;
+$$;
+
+create or replace function public.get_project_summaries(
+  p_user_id text,
+  p_user_email text,
+  p_limit integer,
+  p_offset integer,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text,
+  name text,
+  created_at timestamptz,
+  updated_at timestamptz,
+  is_owner boolean
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select
+    p.id,
+    p.user_id::text as user_id,
+    p.name,
+    p.created_at,
+    p.updated_at,
+    coalesce(p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end), false) as is_owner
+  from public.project_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.projects p on p.id=access.project_id
+  where true
+    and public.workspace_matches(p_workspace, p.org_id)
+  order by p.updated_at desc, p.created_at desc, p.id asc
+  limit greatest(coalesce(p_limit, 11), 1)
+  offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+-- Migration date: 2026-10-30
+create or replace function public.review_list_access(p_user_id text,p_user_email text,p_project_id text,p_workspace text)
+returns table(review_id uuid,role text) language sql stable set search_path=public,pg_temp as $$
+  with actor as materialized (
+    select case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end id,
+      nullif(lower(p_user_email),'') email,
+      case when p_project_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_project_id::uuid end project_id
+  ), project_roles as materialized (
+    -- A requested project is one PK lookup, not an all-projects permission scan.
+    select p.id project_id,public.project_access_role(p.id,p.user_id,p.org_id,p_user_id,p_user_email) role
+      from public.projects p where p.id=(select project_id from actor)
+    union all
+    select * from public.project_list_access(p_user_id,p_user_email,p_workspace) where p_project_id is null
+  ), candidates as materialized (
+    select r.id from project_roles p join public.tabular_reviews r on r.project_id=p.project_id where p.role is not null
+    union select r.id from public.tabular_reviews r where p_project_id is null and r.user_id=(select id from actor)
+    union select g.tabular_review_id from public.tabular_review_access_grants g where p_project_id is null and g.email=(select email from actor)
+    union select a.item_id from public.org_private_content_access a where p_project_id is null and a.user_id=(select id from actor) and a.kind='tabular_review'
+  ), verdicts as materialized (
+    select r.id,case when r.project_id is not null then p.role
+      else public.review_access_role(r.id,r.user_id,r.project_id,r.org_id,p_user_id,p_user_email) end role
+    from candidates c
+    cross join lateral (select item.* from public.tabular_reviews item where item.id=c.id offset 0) r
+    left join project_roles p on p.project_id=r.project_id
+    where r.archived_at is null and public.org_is_active(r.org_id)
+      and case when p_workspace is null then true when p_workspace='personal' then r.org_id is null else r.org_id=p_workspace::uuid end
+  ) select id,role from verdicts where role is not null;
+$$;
+revoke all on function public.review_list_access(text,text,text,text) from public,anon,authenticated;
+grant execute on function public.review_list_access(text,text,text,text) to service_role;
+
+create or replace function public.get_tabular_reviews_overview(
+  p_user_id text,
+  p_user_email text,
+  p_project_id text,
+  p_scope text,
+  p_limit integer,
+  p_offset integer,
+  p_search_term text,
+  p_sort_key text,
+  p_sort_direction text,
+  p_workspace text default null,
+  p_owner_user_id text default null
+)
+returns table (
+  id uuid,
+  project_id uuid,
+  user_id text,
+  title text,
+  columns_config jsonb,
+  document_ids jsonb,
+  skill_id uuid,
+  created_at timestamptz,
+  updated_at timestamptz,
+  is_owner boolean,
+  access_role text,
+  document_count integer
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with visible_reviews as (
+    select tr.*,access.role as list_access_role
+    from public.review_list_access(p_user_id,p_user_email,p_project_id,p_workspace) access
+    join public.tabular_reviews tr on tr.id=access.review_id
+    where (p_project_id is null or tr.project_id = (case when p_project_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_project_id::uuid end))
+      and public.workspace_matches(p_workspace, tr.org_id)
+      and (p_owner_user_id is null or tr.user_id = (case when p_owner_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_owner_user_id::uuid end))
+      and (
+        coalesce(p_scope, 'all') = 'all'
+        or (p_scope = 'in-project' and tr.project_id is not null)
+        or (p_scope = 'standalone' and tr.project_id is null)
+      )
+      and (
+        p_search_term is null
+        or p_search_term = ''
+        or lower(tr.title) like
+          '%' ||
+          replace(
+            replace(
+              replace(lower(p_search_term), '\', '\\'),
+              '%',
+              '\%'
+            ),
+            '_',
+            '\_'
+          ) ||
+          '%'
+          escape '\'
+      )
+  ),
+  -- Page first. Document counts are computed for every visible review only
+  -- when the caller sorts by them; otherwise only for the page's rows.
+  page as materialized (
+    select * from (
+      select vr.*,
+        case when p_sort_key = 'documents' then case
+          when jsonb_typeof(vr.document_ids) = 'array'
+            then (
+              select count(distinct doc_id.value)::integer
+              from jsonb_array_elements_text(vr.document_ids) as doc_id(value)
+            )
+          else (
+            select count(distinct tc.document_id)::integer
+            from public.tabular_cells tc
+            where tc.review_id = vr.id
+          )
+        end end as sort_document_count
+      from visible_reviews vr
+    ) vr
+    order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vr.title, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vr.title, '')) else null end desc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'asc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end asc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'desc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end desc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'asc' then vr.sort_document_count else null end asc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'desc' then vr.sort_document_count else null end desc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then coalesce(vr.updated_at, vr.created_at) else null end asc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then coalesce(vr.updated_at, vr.created_at) else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vr.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vr.created_at else null end desc,
+    vr.created_at desc,
+    vr.id asc
+    limit greatest(coalesce(p_limit, 20), 1)
+    offset greatest(coalesce(p_offset, 0), 0)
+  )
+  select
+    vr.id,
+    vr.project_id,
+    vr.user_id::text as user_id,
+    vr.title,
+    vr.columns_config,
+    vr.document_ids,
+    vr.skill_id,
+    vr.created_at,
+    vr.updated_at,
+    coalesce(vr.user_id::text = p_user_id, false) as is_owner,
+    vr.list_access_role as access_role,
+    coalesce(vr.sort_document_count, case
+          when jsonb_typeof(vr.document_ids) = 'array'
+            then (
+              select count(distinct doc_id.value)::integer
+              from jsonb_array_elements_text(vr.document_ids) as doc_id(value)
+            )
+          else (
+            select count(distinct tc.document_id)::integer
+            from public.tabular_cells tc
+            where tc.review_id = vr.id
+          )
+        end) as document_count
+  from page vr
+  order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vr.title, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vr.title, '')) else null end desc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'asc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end asc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'desc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end desc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'asc' then vr.sort_document_count else null end asc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'desc' then vr.sort_document_count else null end desc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then coalesce(vr.updated_at, vr.created_at) else null end asc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then coalesce(vr.updated_at, vr.created_at) else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vr.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vr.created_at else null end desc,
+    vr.created_at desc,
+    vr.id asc;
+$$;
+
+create or replace function public.get_tabular_review_ids_overview(
+  p_user_id text,
+  p_user_email text,
+  p_project_id text,
+  p_scope text,
+  p_search_term text,
+  p_limit integer,
+  p_offset integer,
+  p_workspace text default null,
+  p_owner_user_id text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select tr.id, tr.user_id::text as user_id
+  from public.review_list_access(p_user_id,p_user_email,p_project_id,p_workspace) access
+    join public.tabular_reviews tr on tr.id=access.review_id
+  where (p_project_id is null or tr.project_id = (case when p_project_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_project_id::uuid end))
+    and public.workspace_matches(p_workspace, tr.org_id)
+    and (p_owner_user_id is null or tr.user_id = (case when p_owner_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_owner_user_id::uuid end))
+    and (
+      coalesce(p_scope, 'all') = 'all'
+      or (p_scope = 'in-project' and tr.project_id is not null)
+      or (p_scope = 'standalone' and tr.project_id is null)
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(tr.title) like
+        '%' ||
+        replace(
+          replace(
+            replace(lower(p_search_term), '\', '\\'),
+            '%',
+            '\%'
+          ),
+          '_',
+          '\_'
+        ) ||
+        '%'
+        escape '\'
+    )
+  order by tr.created_at desc, tr.id asc
+  limit greatest(coalesce(p_limit, 1000), 1)
+  offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+-- Migration date: 2026-10-30
+create index if not exists skill_shares_lower_email_idx on public.skill_shares(lower(shared_with_email));
+create or replace function public.skill_list_access(p_user_id text,p_user_email text,p_workspace text default null)
+returns table(skill_id uuid,role text) language sql stable set search_path=public,pg_temp as $$
+  with actor as materialized (
+    select case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end id,
+      nullif(lower(p_user_email),'') email
+  ), candidates as materialized (
+    select w.id from public.skills w where w.user_id=(select id from actor)
+    -- As for projects: public skills, all of them for an org Owner, and
+    -- per-member overrides; never another member's private skill.
+    union select w.id from public.org_members m join public.skills w on w.org_id=m.org_id and w.visibility='organization' where m.user_id=(select id from actor)
+    union select w.id from public.org_members m join public.skills w on w.org_id=m.org_id where m.user_id=(select id from actor) and m.role='owner'
+    union select o.skill_id from public.skill_org_access_overrides o where o.user_id=(select id from actor)
+    union select g.skill_id from public.skill_shares g where lower(g.shared_with_email)=(select email from actor)
+    union select a.item_id from public.org_private_content_access a where a.user_id=(select id from actor) and a.kind='skill'
+  ), verdicts as materialized (
+    select w.id,public.skill_access_role(w.id,w.user_id,w.org_id,p_user_id,p_user_email) role
+    from candidates c cross join lateral (select item.* from public.skills item where item.id=c.id offset 0) w
+    where case when p_workspace is null then true when p_workspace='personal' then w.org_id is null else w.org_id=p_workspace::uuid end
+  ) select id,role from verdicts where role is not null;
+$$;
+revoke all on function public.skill_list_access(text,text,text) from public,anon,authenticated;
+grant execute on function public.skill_list_access(text,text,text) to service_role;
+
+create or replace function public.get_skills_overview(
+  p_user_id text,
+  p_user_email text default null,
+  p_type text default null
+)
+returns table (
+  id uuid,
+  user_id text,
+  org_id uuid,
+  access_scope text,
+  organization_name text,
+  title text,
+  type text,
+  prompt_md text,
+  columns_config jsonb,
+  language text,
+  practice text,
+  jurisdictions text[],
+  is_system boolean,
+  created_at timestamptz,
+  allow_edit boolean,
+  is_owner boolean,
+  shared_by_name text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with accessible as materialized (
+    select w.*,access.role as list_role
+    from public.skill_list_access(p_user_id,p_user_email,null) access
+    join public.skills w on w.id=access.skill_id
+  ), owned as (
+    select
+      w.id,
+      w.user_id::text as user_id,
+      w.org_id,
+      public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      (
+        select nullif(trim(o.name), '')
+        from public.organizations o
+        where o.id = w.org_id
+      ) as organization_name,
+      w.title,
+      w.type,
+      w.prompt_md,
+      w.columns_config,
+      w.language,
+      w.practice,
+      w.jurisdictions,
+      false as is_system,
+      w.created_at,
+      true as allow_edit,
+      true as is_owner,
+      null::text as shared_by_name,
+      0 as sort_bucket
+    from accessible w
+    where w.user_id::text = p_user_id
+      and w.list_role is not null
+      and (p_type is null or w.type = p_type)
+  ),
+  shared as (
+    select
+      w.id,
+      w.user_id::text as user_id,
+      w.org_id,
+      'shared'::text as access_scope,
+      null::text as organization_name,
+      w.title,
+      w.type,
+      w.prompt_md,
+      w.columns_config,
+      w.language,
+      w.practice,
+      w.jurisdictions,
+      false as is_system,
+      w.created_at,
+      (ws.role in ('owner', 'editor')) as allow_edit,
+      (ws.role = 'owner') as is_owner,
+      nullif(trim(up.display_name), '') as shared_by_name,
+      1 as sort_bucket
+    from public.skill_shares ws
+    join accessible w
+      on w.id = ws.skill_id
+    left join public.user_profiles up
+      on up.user_id = ws.shared_by_user_id
+    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
+      and w.org_id is null
+      and (p_type is null or w.type = p_type)
+  ),
+  org_shared as (
+    -- Skills in an org the caller belongs to. Admins default to Owner and
+    -- Members default to Editor; per-skill overrides may narrow either.
+    -- Mirrors resolveSkillAccess in routes/skills.ts, so a row's
+    -- affordances in the list match what the detail route will allow.
+    select
+      w.id,
+      w.user_id::text as user_id,
+      w.org_id,
+      public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      (
+        select nullif(trim(o.name), '')
+        from public.organizations o
+        where o.id = w.org_id
+      ) as organization_name,
+      w.title,
+      w.type,
+      w.prompt_md,
+      w.columns_config,
+      w.language,
+      w.practice,
+      w.jurisdictions,
+      false as is_system,
+      w.created_at,
+      (w.list_role in ('owner', 'editor')) as allow_edit,
+      (w.list_role = 'owner') as is_owner,
+      nullif(trim(up.display_name), '') as shared_by_name,
+      2 as sort_bucket
+    from accessible w
+    left join public.user_profiles up
+      on up.user_id = w.user_id
+    where w.org_id is not null
+      and (w.user_id is null or w.user_id::text <> p_user_id)
+      and (p_type is null or w.type = p_type)
+      and w.list_role is not null
+  ),
+  visible_skills as (
+    select * from owned
+    union all
+    select * from shared
+    union all
+    select * from org_shared
+  )
+  select
+    vw.id,
+    vw.user_id,
+    vw.org_id,
+    vw.access_scope,
+    vw.organization_name,
+    vw.title,
+    vw.type,
+    vw.prompt_md,
+    vw.columns_config,
+    vw.language,
+    vw.practice,
+    vw.jurisdictions,
+    vw.is_system,
+    vw.created_at,
+    vw.allow_edit,
+    vw.is_owner,
+    vw.shared_by_name
+  from visible_skills vw
+  order by vw.sort_bucket asc, vw.created_at desc;
+$$;
+
+create or replace function public.get_skills_overview(
+  p_user_id text,
+  p_user_email text,
+  p_type text,
+  p_scope text,
+  p_limit integer,
+  p_offset integer,
+  p_search_term text,
+  p_sort_key text,
+  p_sort_direction text,
+  p_practice text,
+  p_language text,
+  p_jurisdiction text,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text,
+  org_id uuid,
+  access_scope text,
+  organization_name text,
+  title text,
+  type text,
+  prompt_md text,
+  columns_config jsonb,
+  language text,
+  practice text,
+  jurisdictions text[],
+  is_system boolean,
+  created_at timestamptz,
+  allow_edit boolean,
+  is_owner boolean,
+  shared_by_name text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with accessible as materialized (
+    select w.*,access.role as list_role
+    from public.skill_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.skills w on w.id=access.skill_id
+  ), owned as (
+    select
+      w.id, w.user_id::text as user_id, w.org_id,
+      public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      (
+        select nullif(trim(o.name), '')
+        from public.organizations o
+        where o.id = w.org_id
+      ) as organization_name,
+      w.title, w.type, w.prompt_md,
+      w.columns_config, w.language, w.practice, w.jurisdictions,
+      false as is_system, w.created_at,
+      true as allow_edit, true as is_owner, null::text as shared_by_name,
+      0 as sort_bucket
+    from accessible w
+    where w.user_id::text = p_user_id
+      and w.list_role is not null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  shared as (
+    select
+      w.id, w.user_id::text as user_id, w.org_id,
+      'shared'::text as access_scope, null::text as organization_name,
+      w.title, w.type, w.prompt_md,
+      w.columns_config, w.language, w.practice, w.jurisdictions,
+      false as is_system, w.created_at,
+      (ws.role in ('owner', 'editor')) as allow_edit,
+      (ws.role = 'owner') as is_owner,
+      nullif(trim(up.display_name), '') as shared_by_name,
+      1 as sort_bucket
+    from public.skill_shares ws
+    join accessible w
+      on w.id = ws.skill_id
+    left join public.user_profiles up
+      on up.user_id = ws.shared_by_user_id
+    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
+      and w.org_id is null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  org_shared as (
+    -- Skills in an org the caller belongs to. Admins default to Owner and
+    -- Members default to Editor; per-skill overrides may narrow either.
+    -- Mirrors resolveSkillAccess in routes/skills.ts and the legacy
+    -- 3-argument overload. Under the scope filter these rows count as
+    -- "shared" — shared-with-me and shared-via-my-org are one bucket from
+    -- the caller's point of view.
+    select
+      w.id, w.user_id::text as user_id, w.org_id,
+      public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      (
+        select nullif(trim(o.name), '')
+        from public.organizations o
+        where o.id = w.org_id
+      ) as organization_name,
+      w.title, w.type, w.prompt_md,
+      w.columns_config, w.language, w.practice, w.jurisdictions,
+      false as is_system, w.created_at,
+      (w.list_role in ('owner', 'editor')) as allow_edit,
+      (w.list_role = 'owner') as is_owner,
+      nullif(trim(up.display_name), '') as shared_by_name,
+      2 as sort_bucket
+    from accessible w
+    left join public.user_profiles up
+      on up.user_id = w.user_id
+    where w.org_id is not null
+      and (w.user_id is null or w.user_id::text <> p_user_id)
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+      and w.list_role is not null
+  ),
+  visible_skills as (
+    select * from owned
+    union all
+    select * from shared
+    union all
+    select * from org_shared
+  )
+  select
+    vw.id, vw.user_id, vw.org_id, vw.access_scope, vw.organization_name,
+    vw.title, vw.type, vw.prompt_md, vw.columns_config,
+    vw.language, vw.practice, vw.jurisdictions, vw.is_system, vw.created_at,
+    vw.allow_edit, vw.is_owner, vw.shared_by_name
+  from visible_skills vw
+  where (
+      coalesce(p_scope, 'all') = 'all'
+      or (p_scope = 'owned' and vw.sort_bucket = 0)
+      or (p_scope = 'shared' and vw.sort_bucket in (1, 2))
+      or (p_scope = 'private' and vw.access_scope = 'private')
+      or (
+        p_scope = 'collaborative'
+        and vw.access_scope in ('shared', 'organization')
+      )
+      or (p_scope = 'public' and vw.access_scope = 'organization')
+      or (p_scope = 'nonpublic' and vw.access_scope <> 'organization')
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(vw.title) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (p_practice is null or vw.practice = p_practice)
+    and (p_language is null or vw.language = p_language)
+    and (p_jurisdiction is null or vw.jurisdictions @> array[p_jurisdiction])
+  order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vw.title, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vw.title, '')) else null end desc,
+    case when p_sort_key = 'type' and p_sort_direction = 'asc' then vw.type else null end asc,
+    case when p_sort_key = 'type' and p_sort_direction = 'desc' then vw.type else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vw.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vw.created_at else null end desc,
+    vw.sort_bucket asc,
+    vw.created_at desc,
+    vw.id asc
+  limit greatest(coalesce(p_limit, 20), 1)
+  offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+create or replace function public.get_skill_ids_overview(
+  p_user_id text,
+  p_user_email text,
+  p_type text,
+  p_scope text,
+  p_search_term text,
+  p_practice text,
+  p_language text,
+  p_jurisdiction text,
+  p_limit integer,
+  p_offset integer,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with accessible as materialized (
+    select w.*,access.role as list_role
+    from public.skill_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.skills w on w.id=access.skill_id
+  ), owned as (
+    select
+      w.id, w.user_id::text as user_id,
+      public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      w.title, w.practice, w.language, w.jurisdictions,
+      w.created_at, 0 as sort_bucket
+    from accessible w
+    where w.user_id::text = p_user_id
+      and w.list_role is not null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  shared as (
+    select
+      w.id, w.user_id::text as user_id, 'shared'::text as access_scope,
+      w.title, w.practice, w.language, w.jurisdictions,
+      w.created_at, 1 as sort_bucket
+    from public.skill_shares ws
+    join accessible w
+      on w.id = ws.skill_id
+    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
+      and w.org_id is null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  org_shared as (
+    -- Same org-membership arm as get_skills_overview: the ids RPC must
+    -- compute the same visible set, or "select all matching" silently
+    -- omits org-shared rows the list view shows.
+    select
+      w.id, w.user_id::text as user_id, public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      w.title, w.practice, w.language, w.jurisdictions,
+      w.created_at, 2 as sort_bucket
+    from accessible w
+    where w.org_id is not null
+      and (w.user_id is null or w.user_id::text <> p_user_id)
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+      and w.list_role is not null
+  ),
+  visible_skills as (
+    select * from owned
+    union all
+    select * from shared
+    union all
+    select * from org_shared
+  )
+  select vw.id, vw.user_id
+  from visible_skills vw
+  where (
+      coalesce(p_scope, 'all') = 'all'
+      or (p_scope = 'owned' and vw.sort_bucket = 0)
+      or (p_scope = 'shared' and vw.sort_bucket in (1, 2))
+      or (p_scope = 'private' and vw.access_scope = 'private')
+      or (
+        p_scope = 'collaborative'
+        and vw.access_scope in ('shared', 'organization')
+      )
+      or (p_scope = 'public' and vw.access_scope = 'organization')
+      or (p_scope = 'nonpublic' and vw.access_scope <> 'organization')
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(vw.title) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (p_practice is null or vw.practice = p_practice)
+    and (p_language is null or vw.language = p_language)
+    and (p_jurisdiction is null or vw.jurisdictions @> array[p_jurisdiction])
+  order by vw.sort_bucket asc, vw.created_at desc, vw.id asc
+  limit greatest(coalesce(p_limit, 1000), 1)
+  offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+create or replace function public.get_skill_filter_options(
+  p_user_id text,
+  p_user_email text default null,
+  p_type text default null,
+  p_scope text default 'all',
+  p_workspace text default null
+)
+returns table (
+  practices text[],
+  languages text[],
+  jurisdictions text[]
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with accessible as materialized (
+    select w.*,access.role as list_role
+    from public.skill_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.skills w on w.id=access.skill_id
+  ), owned as (
+    select w.practice, w.language, w.jurisdictions, 'owned'::text as source
+    from accessible w
+    where w.user_id::text = p_user_id
+      and w.list_role is not null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  shared as (
+    select w.practice, w.language, w.jurisdictions, 'shared'::text as source
+    from public.skill_shares ws
+    join accessible w on w.id = ws.skill_id
+    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
+      and w.org_id is null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  org_shared as (
+    -- Same org-membership arm as get_skills_overview, including the
+    -- skill_shares NOT EXISTS dedup, so a row visible via both routes
+    -- contributes its options exactly once. Tagged 'shared' to match the
+    -- overview's scope bucketing.
+    select w.practice, w.language, w.jurisdictions, 'shared'::text as source
+    from accessible w
+    where w.org_id is not null
+      and (w.user_id is null or w.user_id::text <> p_user_id)
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+      and w.list_role is not null
+  ),
+  visible as (
+    select * from owned
+    union all
+    select * from shared
+    union all
+    select * from org_shared
+  ),
+  scoped as (
+    select * from visible
+    where coalesce(p_scope, 'all') = 'all' or source = p_scope
+  )
+  select
+    coalesce(
+      array_agg(distinct nullif(trim(practice), '') order by nullif(trim(practice), ''))
+        filter (where nullif(trim(practice), '') is not null),
+      array[]::text[]
+    ) as practices,
+    coalesce(
+      array_agg(distinct nullif(trim(language), '') order by nullif(trim(language), ''))
+        filter (where nullif(trim(language), '') is not null),
+      array[]::text[]
+    ) as languages,
+    coalesce(
+      (select array_agg(distinct jurisdiction order by jurisdiction)
+       from scoped s
+       cross join lateral unnest(coalesce(s.jurisdictions, array[]::text[])) jurisdiction
+       where nullif(trim(jurisdiction), '') is not null),
+      array[]::text[]
+    ) as jurisdictions
+  from scoped;
+$$;
+
+-- Migration date: 2026-10-30
+create or replace function public.search_library_documents(
+  p_user_id text,
+  p_library_kind text,
+  p_limit integer,
+  p_offset integer,
+  p_search_term text default null,
+  p_file_type text default null,
+  p_sort_key text default 'updated',
+  p_sort_direction text default 'desc',
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  project_id uuid,
+  user_id text,
+  status text,
+  folder_id uuid,
+  library_kind text,
+  library_folder_id uuid,
+  current_version_id uuid,
+  created_at timestamptz,
+  updated_at timestamptz,
+  filename text,
+  file_type text,
+  storage_path text,
+  pdf_storage_path text,
+  size_bytes integer,
+  page_count integer,
+  textless_page_count integer,
+  active_version_number integer
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select
+    d.id,
+    d.project_id,
+    d.user_id::text as user_id,
+    d.status,
+    d.folder_id,
+    d.library_kind,
+    d.library_folder_id,
+    d.current_version_id,
+    d.created_at,
+    d.updated_at,
+    coalesce(nullif(trim(v.filename), ''), 'Untitled document') as filename,
+    v.file_type,
+    v.storage_path,
+    v.pdf_storage_path,
+    v.size_bytes,
+    v.page_count,
+    v.textless_page_count,
+    v.version_number as active_version_number
+  from public.documents d
+  left join public.document_versions v
+    on v.id = d.current_version_id
+   and v.deleted_at is null
+  where d.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+    and (case when p_workspace is null then true when p_workspace='personal' then d.org_id is null else d.org_id=p_workspace::uuid end)
+    and d.project_id is null
+    and (
+      (p_library_kind = 'file' and coalesce(d.library_kind, 'file') = 'file')
+      or d.library_kind = p_library_kind
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(coalesce(v.filename, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (
+      p_file_type is null
+      or lower(coalesce(v.file_type, '')) = lower(p_file_type)
+    )
+  order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(v.filename, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(v.filename, '')) else null end desc,
+    case when p_sort_key = 'type' and p_sort_direction = 'asc' then lower(coalesce(v.file_type, '')) else null end asc,
+    case when p_sort_key = 'type' and p_sort_direction = 'desc' then lower(coalesce(v.file_type, '')) else null end desc,
+    case when p_sort_key = 'size' and p_sort_direction = 'asc' then coalesce(v.size_bytes, 0) else null end asc,
+    case when p_sort_key = 'size' and p_sort_direction = 'desc' then coalesce(v.size_bytes, 0) else null end desc,
+    case when p_sort_key = 'version' and p_sort_direction = 'asc' then coalesce(v.version_number, 0) else null end asc,
+    case when p_sort_key = 'version' and p_sort_direction = 'desc' then coalesce(v.version_number, 0) else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then d.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then d.created_at else null end desc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then d.updated_at else null end asc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then d.updated_at else null end desc,
+    d.updated_at desc,
+    d.id asc
+  limit greatest(coalesce(p_limit, 50), 1)
+  offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+create or replace function public.get_library_document_ids(
+  p_user_id text,
+  p_library_kind text,
+  p_search_term text,
+  p_file_type text,
+  p_limit integer,
+  p_offset integer,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select d.id, d.user_id::text as user_id
+  from public.documents d
+  left join public.document_versions v
+    on v.id = d.current_version_id
+   and v.deleted_at is null
+  where d.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+    and (case when p_workspace is null then true when p_workspace='personal' then d.org_id is null else d.org_id=p_workspace::uuid end)
+    and d.project_id is null
+    and (
+      (p_library_kind = 'file' and coalesce(d.library_kind, 'file') = 'file')
+      or d.library_kind = p_library_kind
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(coalesce(v.filename, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (
+      p_file_type is null
+      or lower(coalesce(v.file_type, '')) = lower(p_file_type)
+    )
+  order by d.updated_at desc, d.id asc
+  limit greatest(coalesce(p_limit, 1000), 1)
+  offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+create or replace function public.get_library_filter_options(
+  p_user_id text,
+  p_library_kind text,
+  p_workspace text default null
+)
+returns table (file_types text[])
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select coalesce(
+    array_agg(distinct lower(v.file_type) order by lower(v.file_type))
+      filter (where nullif(trim(v.file_type), '') is not null),
+    array[]::text[]
+  ) as file_types
+  from public.documents d
+  left join public.document_versions v
+    on v.id = d.current_version_id
+   and v.deleted_at is null
+  where d.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+    and (case when p_workspace is null then true when p_workspace='personal' then d.org_id is null else d.org_id=p_workspace::uuid end)
+    and d.project_id is null
+    and (
+      (p_library_kind = 'file' and coalesce(d.library_kind, 'file') = 'file')
+      or d.library_kind = p_library_kind
+    );
+$$;
+
+-- Migration date: 2026-10-30
+create or replace function public.find_document_text(
+  p_user_id text,p_user_email text,p_workspace text,p_scope text,p_query text,
+  p_project_id uuid default null,p_document_id uuid default null,p_version_id uuid default null,
+  p_limit integer default 10,p_offset integer default 0
+) returns jsonb language plpgsql stable security invoker set search_path=public,pg_temp as $$
+declare result jsonb; project_allowed boolean; page_limit integer:=least(greatest(coalesce(p_limit,10),1),20);
+begin
+  if p_scope is null or p_scope not in ('project','library','templates','document') or p_query is null
+    or char_length(trim(p_query))<2 or char_length(p_query)>500
+    or p_offset is null or p_offset<0 or p_offset>100000
+    or (p_scope='project' and p_project_id is null)
+    or (p_scope='document' and p_document_id is null)
+    or (p_version_id is not null and p_scope<>'document') then
+    raise exception 'Invalid document search' using errcode='22023';
+  end if;
+  if p_scope='project' then
+    select public.project_access_role(p.id,p.user_id,p.org_id,p_user_id,p_user_email) is not null
+      into project_allowed from public.projects p where p.id=p_project_id;
+  end if;
+  with eligible as materialized (
+    select d.id document_id,d.library_kind,v.id version_id,v.version_number,v.filename,v.file_type,
+      v.storage_path,v.text_revision
+    from public.documents d join public.document_versions v on v.document_id=d.id
+    where d.archived_at is null and v.deleted_at is null
+      and (case when p_version_id is null then v.id=d.current_version_id else v.id=p_version_id end)
+      and (case when coalesce(p_workspace,'personal')='personal' then d.org_id is null else d.org_id=p_workspace::uuid end)
+      and case p_scope
+        when 'project' then d.project_id=p_project_id
+        when 'library' then d.project_id is null and d.skill_id is null and d.library_kind='file' and d.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+        when 'templates' then d.project_id is null and d.skill_id is null and d.library_kind='template' and d.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+        when 'document' then d.id=p_document_id
+        else false end
+      and case when p_scope='project' then coalesce(project_allowed,false) and public.org_is_active(d.org_id)
+        else public.document_text_access(d.id,p_user_id,p_user_email) end
+  ), coverage as (
+    select count(*) total_versions,
+      count(*) filter(where t.status='ready') indexed_versions,
+      count(*) filter(where t.status='failed') failed_versions,
+      count(*) filter(where t.status is null or t.status in ('pending','processing')) pending_versions,
+      count(*) filter(where t.status='ready' and t.textless_page_count>0) versions_needing_ocr
+    -- Each eligible version's text is one primary-key probe (OFFSET 0 keeps
+    -- the subquery from being flattened). Joined freely, a reused generic
+    -- plan scanned the text table, or its trigram index, across all tenants.
+    from eligible e left join lateral (
+      select item.status,item.textless_page_count from public.document_version_texts item
+      where item.version_id=e.version_id and item.source_revision=e.text_revision and item.extractor_version=1
+      offset 0
+    ) t on true
+  ), hits as (
+    select e.*,t.text_content,strpos(lower(t.text_content),lower(p_query)) pos
+    from eligible e cross join lateral (
+      select item.text_content from public.document_version_texts item
+      where item.version_id=e.version_id and item.source_revision=e.text_revision
+        and item.status='ready' and item.extractor_version=1 and lower(item.text_content) like
+          '%'||replace(replace(replace(lower(p_query),'\','\\'),'%','\%'),'_','\_')||'%' escape '\'
+      offset 0
+    ) t
+    order by e.document_id,e.version_id limit page_limit+1 offset p_offset
+  ), page as (
+    select * from hits order by document_id,version_id limit page_limit
+  )
+  select jsonb_build_object('coverage',(select to_jsonb(coverage) from coverage),
+    'next_offset',case when (select count(*) from hits)>page_limit then p_offset+page_limit else null end,
+    'matches',coalesce((select jsonb_agg(jsonb_build_object(
+      'document_id',document_id,'version_id',version_id,'version_number',version_number,
+      'revision',text_revision,'filename',filename,'file_type',file_type,'storage_path',storage_path,
+      'library_kind',library_kind,'start_char',pos-1,'end_char',pos-1+char_length(p_query),
+      'excerpt_start_char',greatest(pos-161,0),
+      'excerpt',substring(text_content from greatest(pos-160,1) for char_length(p_query)+320)
+    ) order by document_id,version_id) from page),'[]'::jsonb)) into result;
+  return result;
+end;
+$$;
+
+-- Migration date: 2026-10-30
+-- Audit history may contain many events for the same resource. Resolve live
+-- permissions per distinct resource and join the verdict back to each event.
+-- Search still operates on redacted titles: hidden titles cannot affect counts.
+create or replace function public.organization_audit_events(p_org_id uuid,p_actor_id uuid,p_actor_email text,p_event_ids uuid[])
+returns setof public.audit_events language sql stable set search_path=public,pg_temp as $$
+  with events as materialized (
+    -- Two arms instead of "p_event_ids is null or a.id = any(p_event_ids)":
+    -- this body is planned without parameter values, and an OR across a
+    -- parameter test can use neither index. Each arm's parameter test is a
+    -- one-time filter, so exactly one arm runs: a page's ids become
+    -- primary-key lookups, and only the null form reads the organization.
+    select a.* from public.audit_events a where p_event_ids is not null
+      and a.id=any(p_event_ids) and a.org_id=p_org_id and exists(
+        select 1 from public.active_org_members m where m.org_id=p_org_id and m.user_id=p_actor_id and m.role in ('owner','admin'))
+    union all
+    select a.* from public.audit_events a where p_event_ids is null and a.org_id=p_org_id and exists(
+        select 1 from public.active_org_members m where m.org_id=p_org_id and m.user_id=p_actor_id and m.role in ('owner','admin'))
+  ), actor as materialized (
+    select public.can_access_org_private_content(p_org_id,p_actor_id) opens_private
+  ), documents as materialized (
+    select d.* from (select distinct document_id from events where document_id is not null) ids
+    join public.documents d on d.id=ids.document_id and d.org_id=p_org_id and d.archived_at is null
+  ), chats as materialized (
+    select c.*,public.chat_access_role(c.id,c.user_id,c.project_id,c.org_id,p_actor_id::text,p_actor_email) role
+    from (select distinct chat_id from events where chat_id is not null) ids
+    join public.chats c on c.id=ids.chat_id and c.org_id=p_org_id and c.archived_at is null
+  ), reviews as materialized (
+    select r.*,public.review_access_role(r.id,r.user_id,r.project_id,r.org_id,p_actor_id::text,p_actor_email) role
+    from (select distinct review_id from events where review_id is not null) ids
+    join public.tabular_reviews r on r.id=ids.review_id and r.org_id=p_org_id and r.archived_at is null
+  ), projects as materialized (
+    select p.id,public.project_access_role(p.id,p.user_id,p.org_id,p_actor_id::text,p_actor_email) role
+    from (select project_id from events where project_id is not null union select project_id from documents where project_id is not null) ids
+    join public.projects p on p.id=ids.project_id and p.org_id=p_org_id
+  ), skills as materialized (
+    select w.id,public.skill_access_role(w.id,w.user_id,w.org_id,p_actor_id::text,p_actor_email) role
+    from (select distinct skill_id from documents where skill_id is not null) ids
+    join public.skills w on w.id=ids.skill_id and w.org_id=p_org_id
+  ), document_verdicts as materialized (
+    select d.id,(p.role is not null or w.role is not null
+      or (d.project_id is null and d.skill_id is null and d.user_id=p_actor_id)
+      or public.org_private_document_access(d.org_id,d.id,p_actor_id::text)) can_view
+    from documents d left join projects p on p.id=d.project_id left join skills w on w.id=d.skill_id
+  ), targets as materialized (
+    select a.id,
+      case when a.document_id is not null then case when d.project_id is not null then 'project' when d.skill_id is not null then 'skill' else 'document' end
+        when a.review_id is not null then case when r.project_id is not null then 'project' else 'tabular_review' end
+        when a.chat_id is not null then case when c.project_id is not null then 'project' else 'chat' end
+        when a.project_id is not null then 'project'
+        when a.action in ('org.private_content.opened','org.private_content.closed') then a.detail->>'kind'
+        when a.detail->>'skill_id' is not null then 'skill' end kind,
+      case when a.document_id is not null then coalesce(d.project_id,d.skill_id,d.id)::text
+        when a.review_id is not null then coalesce(r.project_id,r.id)::text
+        when a.chat_id is not null then coalesce(c.project_id,c.id)::text
+        when a.project_id is not null then p.id::text
+        when a.action in ('org.private_content.opened','org.private_content.closed') then a.detail->>'item_id'
+        else a.detail->>'skill_id' end item_id
+    from events a left join documents d on d.id=a.document_id left join reviews r on r.id=a.review_id
+      left join chats c on c.id=a.chat_id left join projects p on p.id=a.project_id
+  ), private_descriptors as materialized (
+    select target.kind,target.item_id,jsonb_build_object('kind',item.kind,'item_id',item.item_id,
+      'has_access',public.org_private_access_role(p_org_id,item.kind,item.item_id,p_actor_id::text) is not null) access
+    from (select distinct kind,item_id from targets where item_id is not null) target
+    cross join lateral public.org_private_content_item(p_org_id,target.kind,
+      case when target.item_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then target.item_id::uuid end) item
+    where (select opens_private from actor) and item.user_id is distinct from p_actor_id
+  ), scoped as (
+    select a.*,pd.access as private_access,(
+      pd.access is not null
+      or (a.action like 'org.%' and (a.action not in ('org.private_content.opened','org.private_content.closed') or (select opens_private from actor)))
+      or a.user_id=p_actor_id or p.role is not null or c.role is not null or r.role is not null or d.can_view
+    ) can_view
+    from events a left join targets t on t.id=a.id left join private_descriptors pd on pd.kind=t.kind and pd.item_id=t.item_id
+      left join projects p on p.id=a.project_id left join chats c on c.id=a.chat_id
+      left join reviews r on r.id=a.review_id left join document_verdicts d on d.id=a.document_id
+  )
+  select (jsonb_populate_record(null::public.audit_events,(to_jsonb(s)-'can_view'-'private_access')||
+    case when s.can_view then jsonb_build_object('detail',
+      case when s.private_access is null then s.detail-'private_content_access'
+        else (coalesce(s.detail,'{}'::jsonb)-'private_content_access')||jsonb_build_object('private_content_access',s.private_access) end)
+    else jsonb_build_object('title',null,'detail',null,'project_id',null,'chat_id',null,'review_id',null,'document_id',null) end
+  )).* from scoped s;
+$$;
+
+-- Migration date: 2026-10-30
+-- security definer (migration 20261201_40_member_removal_auth_probe.sql) so
+-- the auth.users probe works whoever removes the member, as in
+-- org_members_protect_last_owner: the backend removes members as
+-- service_role, which Supabase does not let read auth.users.
+create or replace function public.cleanup_removed_org_member_overrides()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare item record; successor uuid; actor uuid; item_table text; item_title text;
+declare snapshot jsonb; active boolean; former_user uuid; needs_reference_fence boolean;
+begin
+  select deleted_at is null into active from public.organizations where id=old.org_id for update;
+  if not found then return old; end if;
+  if public.org_is_team(old.org_id) then
+    -- The auth row is already gone during an account-deletion cascade.
+    select id into former_user from auth.users where id=old.user_id;
+    if active then
+      successor:=coalesce(nullif(current_setting('mike.departure_successor',true),'')::uuid,
+      public.org_default_departure_successor(old.org_id,array[old.user_id]));
+      actor:=coalesce(nullif(current_setting('mike.departure_actor',true),'')::uuid,successor);
+    end if;
+    -- Keep the organization serialization fence (also used by membership
+    -- and account deletion). Projects/skills need only affected-root locks.
+    -- Grant mutations lock their parent, and grants to the departing member
+    -- also lock that membership. Keep the original table/id lock order.
+    -- JSON document references do not acquire a document FK lock. A retained
+    -- chat/review can therefore hold an uncommitted reference to departing
+    -- documents. Only standalone documents (project_id and skill_id null,
+    -- archived or not, so an in-flight restore is covered) can be departure
+    -- items, so only they need the broad fence over every chat and review.
+    -- Project/skill documents follow their root. A document that becomes
+    -- standalone while this runs is caught by the re-check after its row lock
+    -- below. New document inserts acquire the organization fence, so cannot
+    -- appear behind either check.
+    select exists(select 1 from public.documents
+      where org_id=old.org_id and user_id=old.user_id and project_id is null and skill_id is null)
+      into needs_reference_fence;
+    perform root.id from public.projects root join (
+      select id from public.projects where org_id=old.org_id and user_id=old.user_id
+      union select project_id from public.project_org_access_overrides where org_id=old.org_id and user_id=old.user_id and role='owner'
+    ) affected on affected.id=root.id
+    where root.org_id=old.org_id order by root.id for update of root;
+    perform root.id from public.skills root join (
+      select id from public.skills where org_id=old.org_id and user_id=old.user_id
+      union select skill_id from public.skill_org_access_overrides where org_id=old.org_id and user_id=old.user_id and role='owner'
+    ) affected on affected.id=root.id
+    where root.org_id=old.org_id order by root.id for update of root;
+    if needs_reference_fence then
+      perform id from public.chats where org_id=old.org_id order by id for update;
+      perform id from public.tabular_reviews where org_id=old.org_id order by id for update;
+    else
+      perform root.id from public.chats root join (
+        select id from public.chats where org_id=old.org_id and user_id=old.user_id
+        union select g.chat_id from public.chat_access_grants g join public.user_profiles p on lower(p.email)=g.email
+          where p.user_id=old.user_id and g.role='owner'
+      ) affected on affected.id=root.id
+      where root.org_id=old.org_id order by root.id for update of root;
+      perform root.id from public.tabular_reviews root join (
+        select id from public.tabular_reviews where org_id=old.org_id and user_id=old.user_id
+        union select g.tabular_review_id from public.tabular_review_access_grants g join public.user_profiles p on lower(p.email)=g.email
+          where p.user_id=old.user_id and g.role='owner'
+      ) affected on affected.id=root.id
+      where root.org_id=old.org_id order by root.id for update of root;
+    end if;
+    perform id from public.documents where org_id=old.org_id and user_id=old.user_id order by id for update;
+    -- A move out of a project/skill updates the document row, so any such
+    -- move that was in flight at the first check has now committed (or rolled
+    -- back) and no new one can start. If it made a document standalone, take
+    -- the broad fence now: this rare path locks chats/reviews after documents.
+    if not needs_reference_fence and exists(select 1 from public.documents
+      where org_id=old.org_id and user_id=old.user_id and project_id is null and skill_id is null) then
+      perform id from public.chats where org_id=old.org_id order by id for update;
+      perform id from public.tabular_reviews where org_id=old.org_id order by id for update;
+    end if;
+    -- Deleted organizations cannot transfer work. Archive every departure
+    -- item so restoring the organization never exposes ownerless private work.
+    select coalesce(jsonb_agg(to_jsonb(i) ||
+      case when active then '{}'::jsonb else '{"disposition":"archive"}'::jsonb end),'[]') into snapshot
+      from public.org_members_departure_items(old.org_id,array[old.user_id]) i;
+    for item in select * from jsonb_to_recordset(snapshot) as x(kind text,item_id uuid,title text,disposition text) loop
+      if item.disposition='transfer' then
+        if successor is null or successor=old.user_id then
+          raise exception 'An organization must keep at least one owner' using errcode='23514';
+        end if;
+        perform public.assign_org_departure_item(old.org_id,item.kind,item.item_id,successor,actor);
+      else
+        item_table:=case item.kind when 'project' then 'projects' when 'skill' then 'skills'
+          when 'chat' then 'chats' when 'tabular_review' then 'tabular_reviews' else 'documents' end;
+        if item.kind='document' then
+          select coalesce(v.filename,'Untitled document') into item_title from public.documents d
+            left join public.document_versions v on v.id=d.current_version_id where d.id=item.item_id;
+        else
+          execute format('select coalesce(%I, ''Untitled'') from public.%I where id=$1',
+            case when item.kind='project' then 'name' else 'title' end,item_table) into item_title using item.item_id;
+        end if;
+        insert into public.org_departure_archives(org_id,kind,item_id,former_user_id,title)
+          values(old.org_id,item.kind,item.item_id,former_user,item_title) on conflict(kind,item_id) do nothing;
+        -- Null creator prevents a re-invited member reclaiming archived work.
+        execute format('update public.%I set archived_at=now(),user_id=null where id=$1',item_table) using item.item_id;
+        if item.kind='chat' then delete from public.chat_access_grants where chat_id=item.item_id;
+        elsif item.kind='tabular_review' then delete from public.tabular_review_access_grants where tabular_review_id=item.item_id;
+        end if;
+      end if;
+      insert into public.org_departure_events(org_id,actor_id,action,detail) values(old.org_id,actor,
+        case when item.disposition='transfer' then 'item.transferred' else 'item.archived' end,
+        jsonb_build_object('kind',item.kind,'item_id',item.item_id,'assigned_to',case when item.disposition='transfer' then successor end));
+    end loop;
+    insert into public.org_departure_events(org_id,actor_id,action,detail)
+      values(old.org_id,actor,'member.departed',jsonb_build_object('transferred',
+        (select count(*) from jsonb_array_elements(snapshot) x where x->>'disposition'='transfer'),
+        'archived',(select count(*) from jsonb_array_elements(snapshot) x where x->>'disposition'='archive')));
+  end if;
+  if public.org_is_team(old.org_id) then
+    update public.projects set user_id=null where org_id=old.org_id and user_id=old.user_id;
+    update public.skills set user_id=null where org_id=old.org_id and user_id=old.user_id;
+    update public.chats set user_id=null where org_id=old.org_id and user_id=old.user_id;
+    update public.tabular_reviews set user_id=null where org_id=old.org_id and user_id=old.user_id;
+    update public.documents set user_id=null where org_id=old.org_id and user_id=old.user_id;
+  end if;
+  delete from public.project_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
+  delete from public.skill_org_access_overrides where org_id=old.org_id and user_id=old.user_id;
+  delete from public.chat_access_grants g using public.chats c,public.user_profiles p
+    where g.chat_id=c.id and c.org_id=old.org_id and p.user_id=old.user_id and g.email=lower(p.email);
+  delete from public.tabular_review_access_grants g using public.tabular_reviews r,public.user_profiles p
+    where g.tabular_review_id=r.id and r.org_id=old.org_id and p.user_id=old.user_id and g.email=lower(p.email);
+  return old;
+end;
+$$;
+
+-- Migration date: 2026-10-30
+-- Select the project page before hydrating filename matches. A match test
+-- needs only existence; it must not transfer every matching document from
+-- every reachable project merely to discard all but one page in JavaScript.
+create or replace function public.search_project_directory(
+  p_user_id text,p_user_email text,p_search_term text,p_limit integer,p_offset integer,p_workspace text default null
+) returns jsonb language sql stable set search_path=public,pg_temp as $$
+  with search as materialized (
+    select lower(coalesce(p_search_term,'')) term,
+      '%'||replace(replace(replace(coalesce(p_search_term,''),'\','\\'),'%','\%'),'_','\_')||'%' pattern
+  ), reachable as materialized (
+    select p.* from public.project_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.projects p on p.id=access.project_id
+  ), page as materialized (
+    select p.* from reachable p cross join search s
+    where strpos(lower(coalesce(p.name,'')),s.term)>0 or strpos(lower(coalesce(p.cm_number,'')),s.term)>0
+      or exists(select 1 from public.documents d join public.document_versions v on v.id=d.current_version_id and v.deleted_at is null
+        where d.project_id=p.id and v.filename ilike s.pattern escape '\')
+    order by p.updated_at desc nulls last,p.id
+    limit greatest(coalesce(p_limit,20),1)+1 offset greatest(coalesce(p_offset,0),0)
+  ), page_documents as materialized (
+    select d.* from page p cross join search s
+    cross join lateral (
+      select item.* from public.documents item
+      join public.document_versions v on v.id=item.current_version_id and v.deleted_at is null
+      where item.project_id=p.id and v.filename ilike s.pattern escape '\'
+      offset 0
+    ) d
+  ), grouped_documents as (
+    select d.project_id,jsonb_agg(to_jsonb(d) order by d.id) documents from page_documents d group by d.project_id
+  )
+  select coalesce(jsonb_agg(to_jsonb(p)||jsonb_build_object(
+    'is_owner',coalesce(p.user_id::text=p_user_id,false),'documents',coalesce(d.documents,'[]'::jsonb),'folders','[]'::jsonb
+  ) order by p.updated_at desc nulls last,p.id),'[]'::jsonb)
+  from page p left join grouped_documents d on d.project_id=p.id;
+$$;
+revoke all on function public.search_project_directory(text,text,text,integer,integer,text) from public,anon,authenticated;
+grant execute on function public.search_project_directory(text,text,text,integer,integer,text) to service_role;
+
+-- Compatibility overload delegates to the final workspace-aware review RPC.
+create or replace function public.get_tabular_reviews_overview(
+  p_user_id text,
+  p_user_email text default null,
+  p_project_id text default null
+)
+returns table (
+  id uuid,
+  project_id uuid,
+  user_id text,
+  title text,
+  columns_config jsonb,
+  document_ids jsonb,
+  skill_id uuid,
+  created_at timestamptz,
+  updated_at timestamptz,
+  is_owner boolean,
+  access_role text,
+  document_count integer
+)
+language sql
+stable
+as $$
+  select *
+  from public.get_tabular_reviews_overview(
+    p_user_id, p_user_email, p_project_id, 'all', 2147483647, 0,
+    null, 'created', 'desc'
+  );
+$$;
+
+-- Migration date: 2026-11-01
+-- Every ON DELETE CASCADE / SET NULL runs "where <child column> = <deleted
+-- parent id>" once per deleted parent row. Without an index led by that
+-- column each one scans the whole child table across every tenant. Nullable
+-- columns are indexed only where set: the cascade's equality implies it.
+create index if not exists tabular_cells_row_idx
+  on public.tabular_cells(row_id);
+create index if not exists tabular_cells_document_idx
+  on public.tabular_cells(document_id);
+create index if not exists tabular_review_rows_document_idx
+  on public.tabular_review_rows(document_id) where document_id is not null;
+create index if not exists tabular_review_rows_folder_idx
+  on public.tabular_review_rows(folder_id) where folder_id is not null;
+create index if not exists tabular_review_rows_library_folder_idx
+  on public.tabular_review_rows(library_folder_id) where library_folder_id is not null;
+create index if not exists documents_current_version_idx
+  on public.documents(current_version_id) where current_version_id is not null;
+create index if not exists documents_folder_idx
+  on public.documents(folder_id) where folder_id is not null;
+create index if not exists documents_library_folder_idx
+  on public.documents(library_folder_id) where library_folder_id is not null;
+create index if not exists playbook_runs_edited_version_idx
+  on public.playbook_runs(edited_version_id) where edited_version_id is not null;
+create index if not exists tabular_reviews_skill_idx
+  on public.tabular_reviews(skill_id) where skill_id is not null;
+create index if not exists project_subfolders_parent_idx
+  on public.project_subfolders(parent_folder_id) where parent_folder_id is not null;
+-- clear_org_private_item_access deletes "where kind=<item kind> and
+-- item_id=<deleted item>" on every delete/move/archive of a project,
+-- skill, chat, review or document. Neither existing index leads with it.
+create index if not exists org_private_content_access_item_idx
+  on public.org_private_content_access(kind,item_id);
+
+-- Migration date: 2026-11-01
+-- Membership candidates: an organization's public projects/skills are
+-- reachable by every member without touching its private ones.
+create index if not exists projects_org_visibility_idx
+  on public.projects(org_id,visibility) where org_id is not null;
+create index if not exists skills_org_visibility_idx
+  on public.skills(org_id,visibility) where org_id is not null;
+
+-- Migration date: 2026-11-01
+-- Reverse document references: which chat messages and reviews name one
+-- document. jsonb_path_ops serves files @> '[{"document_id":"..."}]';
+-- document_ids needs the default opclass for its ? (key/element) test, and
+-- no partial predicate: the planner cannot prove "document_ids is not null"
+-- from a ? test against a parameter, so a partial index would go unused.
+create index if not exists chat_messages_files_idx
+  on public.chat_messages using gin (files jsonb_path_ops) where files is not null;
+create index if not exists tabular_reviews_document_ids_idx
+  on public.tabular_reviews using gin (document_ids);
+
+-- Migration date: 2026-11-01
+-- Payload lookups the backend runs against db_jobs. Without these each one
+-- reads the whole queue table, done and failed history included:
+--  * account erasure deletes every job naming the user (payload userId, or
+--    base.userId) and lists that user's export.build jobs;
+--  * account erasure lists the user's memory.consolidate jobs by actorUserId
+--    in any status (the epoch index covers only live ones);
+--  * document_cache_writer_active and the inline text runner find a
+--    version's precompute/extract jobs by versionId.
+-- Partial predicates keep each index to the rows that carry the key; an
+-- equality on the expression implies "is not null", so the planner can use
+-- them for parameterized queries.
+create index if not exists db_jobs_payload_user_idx
+  on public.db_jobs((payload->>'userId')) where (payload->>'userId') is not null;
+create index if not exists db_jobs_payload_base_user_idx
+  on public.db_jobs((payload->'base'->>'userId')) where (payload->'base'->>'userId') is not null;
+create index if not exists db_jobs_memory_actor_idx
+  on public.db_jobs((payload->>'actorUserId')) where kind = 'memory.consolidate';
+create index if not exists db_jobs_text_version_idx
+  on public.db_jobs((payload->>'versionId'))
+  where kind in ('document.extract_text', 'document.precompute_text');
+
+-- Migration date: 2026-11-01
+-- resolve_project_folder_path / resolve_library_folder_path look a sibling
+-- up by its case- and space-insensitive name once per path segment, and
+-- once per "(2)", "(3)" ... rename probe. With only (project_id) or
+-- (user_id, library_kind) indexed, each lookup read every folder in the
+-- project or library. Keyed by the normalized name, a lookup reads only
+-- the folders of that name; the parent (matched with IS NOT DISTINCT FROM,
+-- which no index can serve) and workspace are checked on those few rows.
+create index if not exists project_subfolders_name_idx
+  on public.project_subfolders(project_id,lower(btrim(name)));
+create index if not exists library_folders_name_idx
+  on public.library_folders(user_id,library_kind,lower(btrim(name)));
+
+-- Migration date: 2026-11-01
+-- list_org_private_content pages an organization's private catalogue by
+-- lower(title), item id. Each kind's catalogue rows, in that order, so a
+-- page reads about offset + limit rows per kind instead of sorting them all.
+create index if not exists projects_private_catalogue_idx
+  on public.projects(org_id,lower(name),id) where archived_at is null and visibility = 'private';
+create index if not exists skills_private_catalogue_idx
+  on public.skills(org_id,lower(title),id) where archived_at is null and visibility = 'private';
+create index if not exists chats_private_catalogue_idx
+  on public.chats(org_id,lower(title),id) where archived_at is null and project_id is null;
+create index if not exists tabular_reviews_private_catalogue_idx
+  on public.tabular_reviews(org_id,lower(title),id) where archived_at is null and project_id is null;
+
+-- Migration date: 2026-11-01
+-- backfill_document_text's work list: text rows not yet ready. Ready rows
+-- (almost all of them) stay out of the index.
+create index if not exists document_version_texts_unfinished_idx
+  on public.document_version_texts(status,version_id) where status <> 'ready';
+
+-- Migration date: 2026-11-07
+-- Publish a review outcome and its document effects in one transaction.
+-- Drain old in-flight reviews before deploying the new publisher on all workers.
+create or replace function public.publish_playbook_review(
+  p_run_id uuid,
+  p_user_id uuid,
+  p_summary text,
+  p_findings jsonb,
+  p_document_id uuid default null,
+  p_expected_version_id uuid default null,
+  p_expected_storage_path text default null,
+  p_version jsonb default null,
+  p_edits jsonb default '[]'::jsonb
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_run public.playbook_runs%rowtype;
+  v_current uuid;
+  v_document_exists boolean := false;
+  v_source_exists boolean := false;
+  v_source_path text;
+  v_source_document_id uuid;
+  v_source_deleted timestamptz;
+  v_version jsonb;
+  v_version_id uuid;
+  v_findings jsonb := p_findings;
+  v_item jsonb;
+  v_index integer;
+  v_annotation jsonb;
+  v_native boolean := p_version is not null;
+  v_disposition text := 'published';
+  v_completed_at timestamptz := clock_timestamp();
+begin
+  if p_summary is null or p_findings is null or jsonb_typeof(p_findings) <> 'array'
+     or jsonb_array_length(p_findings) > 1000
+     or p_edits is null or jsonb_typeof(p_edits) <> 'array'
+     or jsonb_array_length(p_edits) > 1000 then
+    raise exception 'invalid_review_publication' using errcode = '22023';
+  end if;
+  if exists(
+    select 1 from jsonb_array_elements(p_findings) as f(value)
+    where jsonb_typeof(f.value) is distinct from 'object' or f.value ? 'edit'
+  ) then
+    raise exception 'findings_must_be_unlinked_objects' using errcode = '22023';
+  end if;
+
+  -- Parent first, consistent with existing document lifecycle primitives.
+  -- Lock source bytes as well: updateDocumentVersion can replace that row's
+  -- storage path without updating/locking the parent document pointer.
+  if v_native then
+    if p_document_id is null or p_expected_version_id is null
+       or p_expected_storage_path is null or jsonb_typeof(p_version) <> 'object'
+       or jsonb_array_length(p_edits) = 0 then
+      raise exception 'invalid_review_document' using errcode = '22023';
+    end if;
+    select current_version_id into v_current
+      from public.documents where id = p_document_id for update;
+    v_document_exists := found;
+    select storage_path, deleted_at, document_id
+      into v_source_path, v_source_deleted, v_source_document_id
+      from public.document_versions
+      where id = p_expected_version_id
+      for share;
+    v_source_exists := found;
+  elsif jsonb_array_length(p_edits) <> 0 then
+    raise exception 'edits_require_version' using errcode = '22023';
+  end if;
+
+  select * into v_run from public.playbook_runs
+    where id = p_run_id and user_id = p_user_id for update;
+  if not found then
+    return jsonb_build_object('disposition', 'missing');
+  end if;
+  if v_run.status = 'completed' then
+    -- Never reactivate a result version after a later edit or user action.
+    return jsonb_build_object('disposition', 'existing', 'run', to_jsonb(v_run));
+  end if;
+  if v_run.status <> 'running' then
+    return jsonb_build_object('disposition', 'terminal', 'run', to_jsonb(v_run));
+  end if;
+
+  if v_native then
+    if v_source_exists and v_source_document_id <> p_document_id then
+      raise exception 'review_source_document_mismatch' using errcode = '22023';
+    end if;
+    if v_run.document_id is not null and v_run.document_id <> p_document_id then
+      raise exception 'review_document_mismatch' using errcode = '22023';
+    end if;
+    if v_run.document_id is null or not v_document_exists or not v_source_exists
+       or v_source_deleted is not null or v_current is distinct from p_expected_version_id
+       or v_source_path is distinct from p_expected_storage_path then
+      -- Preserve current text-only source-conflict behavior without changing
+      -- any document. This is a semantic result, not a DB failure fallback.
+      v_native := false;
+      v_disposition := 'source_changed';
+    end if;
+  end if;
+
+  if v_native then
+    v_version_id := (p_version->>'id')::uuid;
+    if p_version ? 'version_number' then
+      raise exception 'review_version_number_is_allocated' using errcode = '22023';
+    end if;
+    if v_version_id is null or nullif(p_version->>'storage_path', '') is null
+       or nullif(p_version->>'filename', '') is null
+       or p_version->>'file_type' is distinct from 'docx'
+       or p_version->>'source' is distinct from 'assistant_edit' then
+      raise exception 'invalid_review_version' using errcode = '22023';
+    end if;
+    -- A previous successful publication would have made the run completed.
+    -- Never quietly adopt unrelated/partial versions via the lifecycle RPC's
+    -- idempotency convenience when the run is still running.
+    if exists(select 1 from public.document_versions where id = v_version_id) then
+      raise exception 'review_version_identity_conflict' using errcode = '23505';
+    end if;
+    if exists(
+      select 1 from jsonb_array_elements(p_edits) as e(value)
+      where jsonb_typeof(e.value->'finding_index') is distinct from 'number'
+         or e.value->>'id' is null or e.value->>'change_id' is null
+    ) or (
+      select count(*) <> count(distinct e.value->>'finding_index')
+        from jsonb_array_elements(p_edits) as e(value)
+    ) then
+      raise exception 'invalid_review_edit_links' using errcode = '22023';
+    end if;
+
+    v_version := public.create_document_version(p_document_id, p_version, false);
+    for v_item in select value from jsonb_array_elements(p_edits) loop
+      v_index := (v_item->>'finding_index')::integer;
+      if v_index < 0 or v_index >= jsonb_array_length(v_findings) then
+        raise exception 'invalid_review_finding_index' using errcode = '22023';
+      end if;
+      insert into public.document_edits(
+        id, document_id, version_id, change_id, del_w_id, ins_w_id,
+        deleted_text, inserted_text, context_before, context_after, status
+      ) values (
+        (v_item->>'id')::uuid, p_document_id, v_version_id,
+        v_item->>'change_id', v_item->>'del_w_id', v_item->>'ins_w_id',
+        coalesce(v_item->>'deleted_text', ''), coalesce(v_item->>'inserted_text', ''),
+        coalesce(v_item->>'context_before', ''), coalesce(v_item->>'context_after', ''), 'pending'
+      );
+      v_annotation := jsonb_strip_nulls(jsonb_build_object(
+        'kind', 'edit', 'edit_id', v_item->>'id', 'document_id', p_document_id,
+        'version_id', v_version_id, 'version_number', (v_version->>'version_number')::integer,
+        'change_id', v_item->>'change_id', 'del_w_id', v_item->>'del_w_id',
+        'ins_w_id', v_item->>'ins_w_id', 'deleted_text', coalesce(v_item->>'deleted_text', ''),
+        'inserted_text', coalesce(v_item->>'inserted_text', ''),
+        'context_before', coalesce(v_item->>'context_before', ''),
+        'context_after', coalesce(v_item->>'context_after', ''),
+        'reason', v_item->>'reason', 'status', 'pending'
+      ));
+      v_findings := jsonb_set(v_findings, array[v_index::text, 'edit'], v_annotation, true);
+    end loop;
+    if not public.activate_document_version(p_document_id, v_version_id) then
+      raise exception 'review_activation_failed' using errcode = 'P0002';
+    end if;
+  end if;
+
+  update public.playbook_runs set
+    status = 'completed', summary = p_summary, findings_json = v_findings,
+    edited_version_id = v_version_id, error = null,
+    completed_at = v_completed_at, updated_at = v_completed_at
+    where id = p_run_id and user_id = p_user_id and status = 'running'
+    returning * into v_run;
+  if not found then
+    raise exception 'review_publication_guard_lost' using errcode = 'P0002';
+  end if;
+  return jsonb_build_object('disposition', v_disposition, 'run', to_jsonb(v_run), 'version', v_version);
+end;
+$$;
+revoke all on function public.publish_playbook_review(uuid, uuid, text, jsonb, uuid, uuid, text, jsonb, jsonb)
+  from public, anon, authenticated;
+grant execute on function public.publish_playbook_review(uuid, uuid, text, jsonb, uuid, uuid, text, jsonb, jsonb)
+  to service_role;
 
 insert into public.schema_migrations (filename) values
   ('20260419_tabular_chat_jsonb.sql'),
@@ -11126,5 +12833,57 @@ insert into public.schema_migrations (filename) values
   ('20261024_02_workspace_scoped_data_deletion.sql'),
   ('20261024_03_backfill_project_child_org_id.sql'),
   ('20261024_04_org_member_data_policy.sql'),
-  ('20261027_01_document_text_failed_jobs.sql')
+  ('20261027_01_document_text_failed_jobs.sql'),
+  ('20261029_01_chat_overview_candidates.sql'),
+  ('20261030_01_document_cleanup_path_indexes.sql'),
+  ('20261030_02_audit_actor_index_seeks.sql'),
+  ('20261030_03_private_item_point_lookup.sql'),
+  ('20261030_04_forward_document_references.sql'),
+  ('20261030_05_project_list_candidates.sql'),
+  ('20261030_06_review_list_candidates.sql'),
+  ('20261030_07_workflow_list_candidates.sql'),
+  ('20261030_08_library_typed_owner_lookup.sql'),
+  ('20261030_09_search_project_verdict_once.sql'),
+  ('20261030_10_audit_distinct_resource_verdicts.sql'),
+  ('20261030_11_departure_affected_root_locks.sql'),
+  ('20261030_20_project_directory_page_first.sql'),
+  ('20261030_21_project_participation_before_page.sql'),
+  ('20261101_01_list_candidate_indexes_online.sql'),
+  ('20261101_02_foreign_key_indexes.sql'),
+  ('20261101_03_member_lookup_by_uuid.sql'),
+  ('20261101_04_org_visibility_indexes.sql'),
+  ('20261101_05_member_list_candidates.sql'),
+  ('20261101_06_departure_email_index_joins.sql'),
+  ('20261101_07_document_reference_indexes.sql'),
+  ('20261101_08_departure_reverse_references.sql'),
+  ('20261101_09_departure_fence_standalone_documents.sql'),
+  ('20261101_10_private_document_access_anchored.sql'),
+  ('20261101_11_audit_page_event_lookup.sql'),
+  ('20261101_12_overview_counts_after_page.sql'),
+  ('20261101_13_document_text_search_per_version.sql'),
+  ('20261101_14_claim_jobs_index_order.sql'),
+  ('20261101_15_db_jobs_payload_indexes.sql'),
+  ('20261101_16_folder_name_indexes.sql'),
+  ('20261101_17_ownerless_items_set_based.sql'),
+  ('20261101_18_departure_root_candidates.sql'),
+  ('20261101_19_audit_username_filter_actors.sql'),
+  ('20261101_20_private_catalogue_indexes.sql'),
+  ('20261101_21_private_catalogue_paged_per_kind.sql'),
+  ('20261101_22_document_text_unfinished_index.sql'),
+  ('20261101_23_document_text_backfill_from_unfinished.sql'),
+  ('20261101_24_wipe_memory_files_batch.sql'),
+  ('20261107_01_playbook_review_publication.sql'),
+  ('20261116_01_tabular_cache_revisions.sql'),
+  ('20261118_01_connector_write_approval_default.sql'),
+  ('20261123_01_org_workspace_preferences.sql'),
+  ('20261124_01_word_chat_workspaces.sql'),
+  ('20261201_40_member_removal_auth_probe.sql'),
+  ('20261209_01_api_key_usage.sql'),
+  ('20261210_01_api_key_usage_batches.sql'),
+  ('20261210_02_rename_workflows_to_skills.sql'),
+  ('20261214_04_skill_creator_authorship.sql'),
+  ('20261215_01_clear_unconfirmed_signup_passwords.sql'),
+  ('20261215_02_upload_claim_skips_capped_users.sql'),
+  ('20261215_03_enable_rls_backend_only_tables.sql'),
+  ('20261215_07_stored_credential_last_used.sql')
 on conflict (filename) do nothing;

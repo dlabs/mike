@@ -1,5 +1,6 @@
 "use client";
 
+import { OpenPage } from "@/app/components/shared/PageSheet";
 import {
     createContext,
     type ReactNode,
@@ -33,7 +34,7 @@ import type {
     Project,
 } from "@/app/components/shared/types";
 import { TableToolbar } from "@/app/components/shared/TableToolbar";
-import { TabPillButtonUI } from "@/shared/ui/TabPillButtonUI";
+import { TabPillButtonUI } from "@mike/ui";
 import { NewTRModal } from "@/app/components/tabular/NewTRModal";
 import { ConfirmPopup } from "@/app/components/popups/ConfirmPopup";
 import {
@@ -591,7 +592,7 @@ export function ProjectWorkspaceProvider({
     return (
         <ProjectWorkspaceContext.Provider value={value}>
             <DocumentWorkspaceScope orgId={projectOrgId}>
-                <div className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+                <OpenPage className="relative">
                     <ProjectPageHeader
                         project={project}
                         search={search}
@@ -726,7 +727,7 @@ export function ProjectWorkspaceProvider({
                             }}
                         />
                     )}
-                </div>
+                </OpenPage>
             </DocumentWorkspaceScope>
         </ProjectWorkspaceContext.Provider>
     );

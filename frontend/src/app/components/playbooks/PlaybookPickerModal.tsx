@@ -12,7 +12,7 @@ import {
 import { useDocumentWorkspace } from "@/app/contexts/WorkspaceContext";
 import { useWorkspaceIdentity } from "@/app/hooks/useWorkspaceIdentity";
 import { listPlaybooks, type Playbook } from "@/app/lib/mikeApi";
-import { LIQUID_GLASS_SUBTLE_CLASS } from "@/shared/ui/LiquidGlassUI";
+import { LIQUID_GLASS_SUBTLE_CLASS } from "@mike/ui";
 
 type Props = {
   open: boolean;
@@ -29,7 +29,7 @@ function ruleNames(playbook: Playbook) {
   ].map((rule) => rule.name || "Untitled rule");
 }
 
-/** Picks a playbook to run in chat; laid out like the workflow picker. */
+/** Picks a playbook to run in chat; laid out like the skill picker. */
 function PlaybookPickerModalForWorkspace({
   open,
   onClose,

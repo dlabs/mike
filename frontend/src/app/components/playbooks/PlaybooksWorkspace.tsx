@@ -5,8 +5,8 @@ import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useQueryParamTab } from "@/app/hooks/useQueryParamTab";
 import {
   AlertCircle,
+  BookOpen,
   Check,
-  ClipboardCheck,
   Loader2,
   MessageSquare,
   MoreHorizontal,
@@ -54,22 +54,16 @@ import {
   PlaybookSources,
   type PlaybookSourcesHandle,
 } from "@/app/components/playbooks/PlaybookSources";
-import { createPlaybookRule } from "@/app/components/playbooks/playbookRules";
-import { HeaderButtonUI } from "@/shared/ui/HeaderButtonsUI";
+import { HeaderButtonUI, Dropdown, DropdownContent, DropdownItem, DropdownTrigger } from "@mike/ui";
 import { ConfirmPopup } from "@/app/components/popups/ConfirmPopup";
 import { reportFault, notifyError } from "@/app/lib/userFacingError";
 import { PageHeader } from "@/app/components/shared/PageHeader";
+import { OpenPage } from "@/app/components/shared/PageSheet";
 import { Modal } from "@/app/components/modals/Modal";
 import { ModalFieldLabel } from "@/app/components/modals/ModalFieldLabel";
 import { ModalSelect } from "@/app/components/modals/ModalSelect";
 import { ModalTextInput } from "@/app/components/modals/ModalTextInput";
-import {
-  Dropdown,
-  DropdownContent,
-  DropdownItem,
-  DropdownTrigger,
-} from "@/shared/ui/dropdown";
-import { modelDisplayName, SETTINGS_MODELS } from "@/shared/lib/modelCatalog";
+import { modelDisplayName, SETTINGS_MODELS } from "@mike/client";
 import { useOllamaModels } from "@/app/hooks/useOllamaModels";
 import { useModelApiKeys } from "@/app/hooks/useModelApiKeys";
 import { buildPlaybookModelOptions } from "@/app/components/playbooks/playbookModelOptions";
@@ -116,6 +110,7 @@ import { AddDocumentsModal } from "@/app/components/modals/AddDocumentsModal";
 import { AccessModal } from "@/app/components/modals/AccessModal";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { userFacingApiError } from "@/app/lib/userFacingError";
+import { settleBulkRequests } from "@/app/lib/bulkRequests";
 import type {
   ContentVisibility,
   Document,
@@ -425,17 +420,6 @@ function PlaybooksWorkspace() {
     if (playbook.canManageAccess) void refreshShares(playbook.id);
   }
 
-  function addRule() {
-    if (!content || !canEdit || busy) return;
-    const rules = content.rules ?? [];
-    const count =
-      rules.length +
-      content.topics.reduce((total, topic) => total + topic.rules.length, 0);
-    const rule = createPlaybookRule(count + 1);
-    changeContent({ ...content, rules: [...rules, rule] });
-    setSelectedRuleId(rule.id);
-  }
-
   /** Shows the new-run form on the Runs tab. */
   function startNewRun() {
     if (busy) return;
@@ -509,19 +493,27 @@ function PlaybooksWorkspace() {
     if (!targets.length) return;
     setBusy("delete-runs");
     try {
-      for (const target of targets) {
-        await deletePlaybookRun(target.id);
+      const { succeeded, failed, firstError } = await settleBulkRequests(
+        targets,
+        (target) => deletePlaybookRun(target.id),
+        // As before: a failure ends the batch and is reported; whatever
+        // was not deleted stays selected for a retry.
+        { stopAfterFailure: true },
+      );
+      const deleted = new Set(succeeded.map((target) => target.id));
+      if (deleted.size) {
         // A retry after a partial failure covers only the runs left.
         setRunDeleteTargets(
-          (current) => current?.filter((item) => item.id !== target.id) ?? null,
+          (current) => current?.filter((item) => !deleted.has(item.id)) ?? null,
         );
         setAllRuns((items) =>
-          (items ?? []).filter((item) => item.id !== target.id),
+          (items ?? []).filter((item) => !deleted.has(item.id)),
         );
         setSelectedRunIds(
-          (ids) => new Set([...ids].filter((id) => id !== target.id)),
+          (ids) => new Set([...ids].filter((id) => !deleted.has(id))),
         );
       }
+      if (failed.length) throw firstError;
       setRunDeleteTargets(null);
     } catch (err) {
       notifyError(err, {
@@ -785,7 +777,7 @@ function PlaybooksWorkspace() {
       message: `${saved.name} has been compiled. Open to view.`,
       durationMs: 10_000,
       actions: [
-        { label: "Open", tone: "blue", onClick: () => openPlaybook(saved.id) },
+        { label: "Open", onClick: () => openPlaybook(saved.id) },
       ],
     });
   };
@@ -870,13 +862,21 @@ function PlaybooksWorkspace() {
     setBusy("delete");
     try {
       if (!(await autosave.flush())) return;
-      for (const target of targets) {
-        await deletePlaybook(target.id);
-        setPlaybooks((items) => items.filter((item) => item.id !== target.id));
+      const { succeeded, failed, firstError } = await settleBulkRequests(
+        targets,
+        (target) => deletePlaybook(target.id),
+        // As before: a failure ends the batch and is reported; whatever
+        // was not deleted stays selected for a retry.
+        { stopAfterFailure: true },
+      );
+      const deleted = new Set(succeeded.map((target) => target.id));
+      if (deleted.size) {
+        setPlaybooks((items) => items.filter((item) => !deleted.has(item.id)));
         setSelectedIds(
-          (ids) => new Set([...ids].filter((id) => id !== target.id)),
+          (ids) => new Set([...ids].filter((id) => !deleted.has(id))),
         );
       }
+      if (failed.length) throw firstError;
       if (selected) openPlaybook(null, { replace: true });
       setDeleteOpen(false);
       setDeleteTargetId(null);
@@ -1020,7 +1020,7 @@ function PlaybooksWorkspace() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+    <OpenPage>
       <PageHeader
         shrink
         breadcrumbs={
@@ -1141,12 +1141,12 @@ function PlaybooksWorkspace() {
                                 aria-hidden="true"
                                 className="h-3.5 w-3.5"
                               />
-                              Use
+                              Run
                             </HeaderButtonUI>
                           </DropdownTrigger>
                           <DropdownContent align="end" className="w-52">
                             <DropdownItem onSelect={startNewRun}>
-                              <ClipboardCheck
+                              <BookOpen
                                 aria-hidden="true"
                                 className="h-4 w-4"
                               />
@@ -1159,7 +1159,7 @@ function PlaybooksWorkspace() {
                                 aria-hidden="true"
                                 className="h-4 w-4"
                               />
-                              Use in assistant
+                              Run in assistant
                             </DropdownItem>
                           </DropdownContent>
                         </Dropdown>
@@ -1199,7 +1199,6 @@ function PlaybooksWorkspace() {
             canEdit={canEdit}
             view={playbookView}
             onViewChange={setPlaybookView}
-            onAddRule={addRule}
             onUpload={() => sourcesRef.current?.upload()}
             onNewRun={startNewRun}
           />
@@ -1635,7 +1634,7 @@ function PlaybooksWorkspace() {
           </div>
         )}
       </Modal>
-    </div>
+    </OpenPage>
   );
 }
 

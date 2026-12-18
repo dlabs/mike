@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const {
+  assertBackendNodeSupported,
   hasExited,
   startLocalStack,
   stopLocalStack,
@@ -20,8 +21,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // "still running" for a dead process, and Cmd+Q sat through the whole 10 s
 // deadline.
 test("hasExited is true for a child killed by a signal, not only for a clean exit code", async () => {
-  const killed = spawn("sleep", ["30"]);
-  const clean = spawn("sh", ["-c", "exit 3"]);
+  const killed = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"]);
+  const clean = spawn(process.execPath, ["-e", "process.exit(3)"]);
   assert.equal(hasExited(killed), false, "a running child has not exited");
   killed.kill("SIGTERM");
   const deadline = Date.now() + 5_000;
@@ -37,7 +38,9 @@ test("hasExited is true for a child killed by a signal, not only for a clean exi
 // skip the stop, orphaning postgres/gotrue on the fixed ports. The quit path
 // must see a booting stack as active, and a stop must end the boot without
 // it spawning anything more.
-test("a stop during boot ends the boot and leaves nothing running", async (t) => {
+test("a stop during boot ends the boot and leaves nothing running", {
+  skip: process.platform === "win32" && "the bundled Postgres fixture needs a POSIX executable",
+}, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mike-supervisor-"));
   const pgBin = path.join(tmp, "resources", "local-stack", "bin", "pg", "bin");
   fs.mkdirSync(pgBin, { recursive: true });
@@ -64,4 +67,21 @@ test("a stop during boot ends the boot and leaves nothing running", async (t) =>
   await assert.rejects(booting, /stopped during boot/);
   assert.equal(localStackActive(), false);
   assert.ok(!statuses.includes("Starting auth…"), "no service starts after the stop");
+});
+
+// The backend runs on Electron's bundled Node. A Node below the backend's
+// engines floor crashed it at boot inside undici (MIKE-BACKEND-3R), so the
+// supervisor refuses to start the stack on one, naming the cause.
+test("refuses to start the backend on an Electron whose Node is below the backend's engines floor", () => {
+  const backendDir = path.resolve(__dirname, "../../../backend");
+  const fakeNode = (version) => ({
+    NODE_OPTIONS: `--import="data:text/javascript,Object.defineProperty(process,'versions',{value:{...process.versions,node:'${version}'}})"`,
+  });
+  assert.throws(
+    () => assertBackendNodeSupported(backendDir, fakeNode("22.14.0")),
+    /Electron's Node\. Mike's backend needs Node >=22\.19\.0 .* this is Node 22\.14\.0/,
+  );
+  assert.doesNotThrow(() => assertBackendNodeSupported(backendDir, fakeNode("22.22.0")));
+  // The Node this test runs on (the same floor applies to it).
+  assert.doesNotThrow(() => assertBackendNodeSupported(backendDir));
 });

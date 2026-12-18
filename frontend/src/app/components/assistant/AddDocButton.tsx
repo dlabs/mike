@@ -2,7 +2,7 @@
 
 import { useRef } from "react";
 import {
-    ClipboardCheck,
+    BookOpen,
     Cloud,
     PlusIcon,
     Upload,
@@ -14,21 +14,21 @@ import {
     DropdownItem,
     DropdownSeparator,
     DropdownTrigger,
-} from "@/shared/ui/dropdown";
+} from "@mike/ui";
 
 interface Props {
     onBrowseAll: () => void;
     onLocalFiles: () => void;
-    /** Adds the workflow and playbook pickers to the menu. */
-    onWorkflows?: () => void;
+    /** Adds the skill and playbook pickers to the menu. */
+    onSkills?: () => void;
     onPlaybooks?: () => void;
 }
 
-/** The composer's + menu: documents, then workflows and playbooks. */
+/** The composer's + menu: documents, then skills and playbooks. */
 export function AddDocButton({
     onBrowseAll,
     onLocalFiles,
-    onWorkflows,
+    onSkills,
     onPlaybooks,
 }: Props) {
     const openingDialog = useRef(false);
@@ -68,14 +68,14 @@ export function AddDocButton({
                     <Cloud aria-hidden="true" className="h-4 w-4 shrink-0 text-gray-500" />
                     Saved Documents
                 </DropdownItem>
-                {(onWorkflows || onPlaybooks) && <DropdownSeparator />}
-                {onWorkflows && (
+                {(onSkills || onPlaybooks) && <DropdownSeparator />}
+                {onSkills && (
                     <DropdownItem onSelect={() => {
                         openingDialog.current = true;
-                        onWorkflows();
+                        onSkills();
                     }}>
                         <Waypoints aria-hidden="true" className="h-4 w-4 shrink-0 text-gray-500" />
-                        Workflows
+                        Skills
                     </DropdownItem>
                 )}
                 {onPlaybooks && (
@@ -83,7 +83,7 @@ export function AddDocButton({
                         openingDialog.current = true;
                         onPlaybooks();
                     }}>
-                        <ClipboardCheck aria-hidden="true" className="h-4 w-4 shrink-0 text-gray-500" />
+                        <BookOpen aria-hidden="true" className="h-4 w-4 shrink-0 text-gray-500" />
                         Playbooks
                     </DropdownItem>
                 )}

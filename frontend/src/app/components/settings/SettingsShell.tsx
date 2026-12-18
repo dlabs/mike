@@ -1,94 +1,96 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { settingsTabButtonClassName } from "@/app/(pages)/settings/settingsStyles";
-
-export interface SettingsShellTab {
-    id: string;
-    label: string;
-    href: string;
-    badge?: ReactNode;
-}
+import { PageHeader } from "@/app/components/shared/PageHeader";
+import { useSectionFocus } from "@/app/components/settings/useSectionFocus";
+import {
+    activeSettingsSection,
+    SettingsAreaContext,
+    type SettingsSectionGroup,
+} from "@/app/components/settings/settingsSections";
 
 /**
- * The frame every settings area shares: a serif title, the sections down the
- * side (across the top when the page is narrow) and the open section beside
- * them. A person's settings and an organization's use the same one, so the
- * two read as the same kind of place.
- *
- * `rootHref` is the area's first section, whose path is a prefix of every
- * other's: it is the open one only on an exact match.
+ * The frame every settings area shares. A section has the page header, its
+ * breadcrumbs naming the area and the open section ("Settings › Memory"),
+ * with the section below. The area's own address is its overview, every
+ * section as a card (SettingsOverview); the area's name leads back there. The
+ * overview has no page header: the area's name heads its centre column, with
+ * the search, which only it has, beneath. A person's settings and an
+ * organization's use the same one, so the two read as the same kind of place.
  */
 export function SettingsShell({
     title,
-    navLabel,
-    tabs,
     rootHref,
+    groups,
+    search,
     children,
 }: {
-    title: ReactNode;
-    /** The navigation's accessible name. */
-    navLabel: string;
-    tabs: SettingsShellTab[];
+    /** The area's name: "Settings", "Organization Settings". */
+    title: string;
+    /** The area's overview page. */
     rootHref: string;
+    /** The sections the caller is offered, `null` until they are known. */
+    groups: SettingsSectionGroup[] | null;
+    /** The area's search, when it has one, under the overview's heading. */
+    search?: ReactNode;
     children: ReactNode;
 }) {
     const router = useRouter();
     const pathname = usePathname();
+    const atRoot = pathname === rootHref;
+    const current = atRoot ? undefined : activeSettingsSection(pathname, groups);
+    const focusSection = useSectionFocus();
+    const area = useMemo(
+        () => ({ title, rootHref, groups, focusSection }),
+        [title, rootHref, groups, focusSection],
+    );
 
     return (
-        <div className="flex h-full flex-col overflow-y-auto">
-            <header className="mx-auto flex h-16 w-full max-w-5xl shrink-0 items-end px-6 pb-2 md:h-24 md:pb-4">
-                <h1 className="text-3xl font-medium font-eb-garamond">
-                    {title}
-                </h1>
-            </header>
-
-            <main className="@container/settings mx-auto w-full max-w-5xl flex-1 px-6 pb-10 pt-4 md:pt-6">
-                <div className="grid grid-cols-1 gap-y-6 @min-[52rem]/settings:grid-cols-[224px_minmax(0,1fr)] @min-[52rem]/settings:gap-x-10">
-                    <nav
-                        aria-label={navLabel}
-                        className="z-10 -ml-3 min-w-0 self-start @min-[52rem]/settings:sticky @min-[52rem]/settings:top-4"
-                    >
-                        <div className="-m-1 min-w-0 p-1">
-                            <div className="-m-1 min-w-0 overflow-x-auto overflow-y-hidden p-1">
-                                <ul className="mb-0 flex gap-1 @min-[52rem]/settings:flex-col">
-                                    {tabs.map((tab) => {
-                                        const active =
-                                            pathname === tab.href ||
-                                            (tab.href !== rootHref &&
-                                                pathname.startsWith(tab.href));
-                                        return (
-                                            <li key={tab.id}>
-                                                <button
-                                                    type="button"
-                                                    aria-current={
-                                                        active
-                                                            ? "page"
-                                                            : undefined
-                                                    }
-                                                    onClick={() =>
-                                                        router.push(tab.href)
-                                                    }
-                                                    className={settingsTabButtonClassName(
-                                                        active,
-                                                    )}
-                                                >
-                                                    {tab.label}
-                                                    {tab.badge ? <> {tab.badge}</> : null}
-                                                </button>
-                                            </li>
-                                        );
-                                    })}
-                                </ul>
+        <SettingsAreaContext.Provider value={area}>
+            <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+                {atRoot ? null : (
+                    <>
+                        {/* The breadcrumbs are the visible title; the page
+                            keeps its heading for assistive tech. */}
+                        <h1 className="sr-only">{title}</h1>
+                        <PageHeader
+                            shrink
+                            breadcrumbs={[
+                                {
+                                    label: title,
+                                    onClick: () => router.push(rootHref),
+                                    title: `Back to ${title}`,
+                                },
+                                current
+                                    ? { label: current.label, cursor: "text" }
+                                    : // Before the area knows its sections.
+                                      { loading: true, skeletonClassName: "w-24" },
+                            ]}
+                        />
+                    </>
+                )}
+                <div className="min-h-0 flex-1 overflow-y-auto">
+                    <main className="@container/settings mx-auto w-full max-w-3xl px-6 pb-10 pt-2">
+                        {atRoot ? (
+                            <div
+                                data-slot="settings-overview-heading"
+                                className="flex flex-col items-center gap-4 pb-6 pt-8 text-center"
+                            >
+                                <h1 className="font-serif text-2xl font-medium text-gray-900">
+                                    {title}
+                                </h1>
+                                {search ? (
+                                    <div className="w-full max-w-md">
+                                        {search}
+                                    </div>
+                                ) : null}
                             </div>
-                        </div>
-                    </nav>
-
-                    <div className="min-w-0 outline-none">{children}</div>
+                        ) : null}
+                        {children}
+                    </main>
                 </div>
-            </main>
-        </div>
+            </div>
+        </SettingsAreaContext.Provider>
     );
 }

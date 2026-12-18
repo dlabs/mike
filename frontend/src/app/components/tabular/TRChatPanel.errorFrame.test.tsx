@@ -9,7 +9,7 @@ import {
 } from "@/app/lib/mikeApi";
 import type { Message } from "@/app/components/shared/types";
 import { TRChatPanel } from "./TRChatPanel";
-import { ToastViewportUI, clearToasts } from "@/shared/ui/ToastUI";
+import { ToastViewportUI, clearToasts } from "@mike/ui";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
@@ -79,6 +79,34 @@ describe("TRChatPanel terminal error frame", () => {
         clearToasts();
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
+    });
+
+    it("shows one notice, the key notice, when the provider rejected the API key", async () => {
+        vi.mocked(streamTabularChat).mockImplementation(async () =>
+            sseResponse([
+                JSON.stringify({
+                    type: "error",
+                    message: "The OpenAI API key was rejected.",
+                    safe_to_display: true,
+                    code: "invalid_api_key",
+                }),
+            ]),
+        );
+        const user = userEvent.setup();
+        render(
+            <>
+                <TRChatPanel reviewId="review-1" onCitationClick={vi.fn()} />
+                <ToastViewportUI />
+            </>,
+        );
+
+        await user.click(await screen.findByRole("button", { name: "Ask" }));
+
+        expect(await screen.findByText("API key rejected")).toBeVisible();
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
+        expect(
+            screen.queryByText("Couldn't get a response"),
+        ).not.toBeInTheDocument();
     });
 
     it("keeps the partial answer, marks the turn failed and offers a Retry that resends the question", async () => {

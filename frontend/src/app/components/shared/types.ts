@@ -1,4 +1,7 @@
-import type { AssistantEvent as WireAssistantEvent } from "@mike/contracts";
+import type {
+  AssistantEvent as WireAssistantEvent,
+  EditAnnotation as WireEditAnnotation,
+} from "@mike/contracts";
 // Shared TypeScript types for Mike AI legal assistant
 
 import type {
@@ -39,7 +42,7 @@ export interface LibraryFolder {
 export type ResourceAccessScope = "private" | "shared" | "organization";
 
 /**
- * Who may open an organization's project or workflow without being named:
+ * Who may open an organization's project or skill without being named:
  * nobody ("private", the default) or every member of its organization.
  * A personal item is always "private"; it is shared by naming people.
  */
@@ -101,9 +104,9 @@ export interface Document {
   id: string;
   user_id?: string;
   project_id: string | null;
-  workflow_id?: string | null;
+  skill_id?: string | null;
   folder_id?: string | null;
-  library_kind?: "file" | "template" | "workflow_asset";
+  library_kind?: "file" | "template" | "skill_asset";
   library_folder_id?: string | null;
   filename: string;
   owner_email?: string | null;
@@ -136,6 +139,16 @@ export type PanelDocumentQuote = SourceDocumentQuote;
 export type PanelSubdocument = SourceSubdocument;
 export type PanelDocument = SourceDocument;
 
+/** Every `SourceDocumentType` the wire contract allows, for runtime checks. */
+export const PANEL_DOCUMENT_TYPES: readonly PanelDocumentType[] = [
+  "docx",
+  "pdf",
+  "spreadsheet",
+  "case",
+  "legislation",
+  "legal_research",
+];
+
 export function isPanelDocument(value: unknown): value is PanelDocument {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return false;
@@ -144,11 +157,8 @@ export function isPanelDocument(value: unknown): value is PanelDocument {
   return (
     typeof document.document_id === "string" &&
     typeof document.title === "string" &&
-    ["docx", "pdf", "spreadsheet", "case", "legislation"].includes(
-      String(document.type),
-    ) &&
+    (PANEL_DOCUMENT_TYPES as readonly string[]).includes(String(document.type)) &&
     Array.isArray(document.metadata) &&
-    Array.isArray(document.quotes) &&
     (document.actions === undefined || Array.isArray(document.actions)) &&
     (document.subdocuments === undefined ||
       Array.isArray(document.subdocuments))
@@ -207,6 +217,14 @@ export interface EditAnnotation {
   context_after?: string;
   reason?: string;
   status: "pending" | "accepted" | "rejected";
+  /** What the change does; absent means a text substitution. */
+  op?: WireEditAnnotation["op"];
+  /** Every revision id the change carries in the file. */
+  w_ids?: string[];
+  /** The words a `format` change restyles. */
+  target_text?: string;
+  /** The formatting a `format` change applies. */
+  font?: WireEditAnnotation["font"];
 }
 
 export type AskInputItem = SharedAskInputItem;
@@ -225,11 +243,14 @@ type WireActivity<T extends WireAssistantEvent["type"]> = Extract<
   { type: T }
 >;
 type WireDelegation = WireActivity<"delegation">;
+/** Client-only: the turn ended before this step reported a result. */
+type Interruptible = { interrupted?: boolean };
 export type AssistantEvent =
   | WireActivity<"text_card">
-  | (WireActivity<"doc_search"> & { isStreaming?: boolean })
-  | (WireActivity<"web_search"> & { isStreaming?: boolean })
-  | (WireActivity<"web_read"> & { isStreaming?: boolean })
+  | (WireActivity<"citations_recorded"> & { isStreaming?: boolean } & Interruptible)
+  | (WireActivity<"doc_search"> & { isStreaming?: boolean } & Interruptible)
+  | (WireActivity<"web_search"> & { isStreaming?: boolean } & Interruptible)
+  | (WireActivity<"web_read"> & { isStreaming?: boolean } & Interruptible)
   | WireActivity<"web_sources">
   | WireActivity<"response_details">
   | (Omit<WireDelegation, "events" | "status" | "model" | "effort"> & {
@@ -240,7 +261,7 @@ export type AssistantEvent =
       effort?: WireDelegation["effort"];
       isStreaming?: boolean;
       activity?: string;
-    })
+    } & Interruptible)
   | (Omit<WireActivity<"reasoning">, "isStreaming"> & { isStreaming?: boolean })
   | (Omit<WireActivity<"error">, "safe_to_display"> & {
       safe_to_display?: boolean;
@@ -253,7 +274,7 @@ export type AssistantEvent =
   | (Omit<WireActivity<"mcp_tool_call">, "error" | "isStreaming"> & {
       error?: string;
       isStreaming?: boolean;
-    })
+    } & Interruptible)
   | AskInputsEvent
   | AskInputsResponseEvent
   | { type: "thinking"; isStreaming?: boolean }
@@ -265,7 +286,7 @@ export type AssistantEvent =
       version_id?: string | null;
       version_number?: number | null;
       isStreaming?: boolean;
-    })
+    } & Interruptible)
   | (Omit<
       WireActivity<"doc_find">,
       "document_id" | "version_id" | "version_number" | "isStreaming"
@@ -274,7 +295,7 @@ export type AssistantEvent =
       version_id?: string | null;
       version_number?: number | null;
       isStreaming?: boolean;
-    })
+    } & Interruptible)
   | (Omit<
       WireActivity<"doc_created">,
       "document_id" | "version_id" | "version_number" | "isStreaming"
@@ -283,6 +304,8 @@ export type AssistantEvent =
       version_id?: string;
       version_number?: number | null;
       isStreaming?: boolean;
+      /** Client-only: the turn ended before this step reported a result. */
+      interrupted?: boolean;
     })
   | WireActivity<"doc_download">
   | (Omit<
@@ -296,8 +319,10 @@ export type AssistantEvent =
       }[];
       error?: string;
       isStreaming?: boolean;
+      /** Client-only: the turn ended before this step reported a result. */
+      interrupted?: boolean;
     })
-  | WireActivity<"workflow_applied">
+  | WireActivity<"skill_applied">
   | (Omit<
       WireActivity<"doc_edited">,
       "version_number" | "annotations" | "error" | "isStreaming"
@@ -306,11 +331,13 @@ export type AssistantEvent =
       annotations: EditAnnotation[];
       error?: string;
       isStreaming?: boolean;
+      /** Client-only: the turn ended before this step reported a result. */
+      interrupted?: boolean;
     })
   | (Omit<
       WireActivity<"courtlistener_search_case_law">,
       "result_count" | "error" | "isStreaming"
-    > & { result_count?: number; error?: string; isStreaming?: boolean })
+    > & { result_count?: number; error?: string; isStreaming?: boolean } & Interruptible)
   | (Omit<
       WireActivity<"courtlistener_get_cases">,
       "case_count" | "opinion_count" | "cases" | "error" | "isStreaming"
@@ -326,7 +353,7 @@ export type AssistantEvent =
       }[];
       error?: string;
       isStreaming?: boolean;
-    })
+    } & Interruptible)
   | (Omit<
       WireActivity<"courtlistener_find_in_case">,
       | "total_matches"
@@ -349,7 +376,7 @@ export type AssistantEvent =
       }[];
       error?: string;
       isStreaming?: boolean;
-    })
+    } & Interruptible)
   | (Omit<
       WireActivity<"courtlistener_read_case">,
       "case_name" | "citation" | "opinion_count" | "error" | "isStreaming"
@@ -359,7 +386,7 @@ export type AssistantEvent =
       opinion_count?: number;
       error?: string;
       isStreaming?: boolean;
-    })
+    } & Interruptible)
   | (Omit<
       WireActivity<"courtlistener_verify_citations">,
       "citation_count" | "match_count" | "error" | "isStreaming"
@@ -368,7 +395,7 @@ export type AssistantEvent =
       match_count?: number;
       error?: string;
       isStreaming?: boolean;
-    })
+    } & Interruptible)
   | (Omit<
       WireActivity<"case_citation">,
       "pdfUrl" | "dateFiled" | "document"
@@ -382,26 +409,17 @@ export type AssistantEvent =
     })
   | (Omit<WireActivity<"content">, "isStreaming"> & { isStreaming?: boolean });
 
-export type CaseCitationQuote = {
-  opinionId: number | null;
-  type: string | null;
-  author: string | null;
-  quote: string;
-  verification?: QuoteVerification;
-};
-
 export interface Message {
   id?: string;
   role: "user" | "assistant";
   content: string;
   files?: MessageFile[];
-  workflow?: { id: string; title: string };
+  skill?: { id: string; title: string };
   /** The playbook the user picked to run, shown as a pill. */
   playbook?: { id: string; title: string };
   model?: string;
   reasoning?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
   citations?: Citation[];
-  citationStatus?: "started" | "partial" | "final";
   events?: AssistantEvent[];
   /** Set when streaming failed; rendered as a red error block. */
   error?: string;
@@ -426,18 +444,6 @@ export type QuoteVerification = {
   end_char?: number;
 };
 
-export type DocumentCitationQuote = {
-  page: number | string;
-  quote: string;
-  verification?: QuoteVerification;
-  /**
-   * Spreadsheet citations are located by cell, not page: `sheet` is the
-   * worksheet name and `cell` is an A1 address or range (e.g. "B7", "B7:C9").
-   */
-  sheet?: string;
-  cell?: string;
-};
-
 export type DocumentCitation = {
   type: "citation_data";
   kind?: "document";
@@ -447,14 +453,17 @@ export type DocumentCitation = {
   version_id?: string | null;
   version_number?: number | null;
   filename: string;
-  /** Legacy single-quote fields. Prefer `quotes` for new citations. */
   page: number | string;
   quote: string;
+  /**
+   * Spreadsheet citations are located by cell, not page: `sheet` is the
+   * worksheet name and `cell` is an A1 address or range (e.g. "B7", "B7:C9").
+   */
   sheet?: string;
   cell?: string;
-  quotes?: DocumentCitationQuote[];
-  /** True only when every quote was matched against the source. */
+  /** True only when the quote was matched against the source. */
   verified?: boolean;
+  verification?: QuoteVerification;
   document?: PanelDocument;
 };
 
@@ -468,9 +477,11 @@ export type CaseCitation = {
   url?: string | null;
   pdfUrl?: string | null;
   dateFiled?: string | null;
-  quotes: CaseCitationQuote[];
-  /** True only when every quote was matched against the opinion text. */
+  opinion_id?: number | null;
+  quote: string;
+  /** True only when the quote was matched against the opinion text. */
   verified?: boolean;
+  verification?: QuoteVerification;
   document?: PanelDocument;
 };
 
@@ -481,6 +492,9 @@ export type CaseCitation = {
  */
 export type Citation = DocumentCitation | CaseCitation;
 
+/** A tracked change of an answer, with the document it changes. */
+export type EditTarget = { edit: EditAnnotation; filename: string };
+
 export function panelDocumentType(filename: string): PanelDocumentType {
   const extension = filename.split(".").pop()?.toLowerCase();
   if (extension === "docx" || extension === "doc") return "docx";
@@ -490,36 +504,43 @@ export function panelDocumentType(filename: string): PanelDocumentType {
   return "pdf";
 }
 
-function legacyCaseSubdocumentId(clusterId: number, opinionId: number): string {
+function caseSubdocumentId(clusterId: number, opinionId: number): string {
   return `case:${clusterId}:opinion:${opinionId}`;
+}
+
+function citationPanelQuote(
+  citation: Citation,
+): PanelDocumentQuote | undefined {
+  if (citation.document?.quote) return citation.document.quote;
+  if (!citation.quote) return undefined;
+  const target: PanelDocumentQuote["target"] =
+    citation.kind !== "case"
+      ? {
+          page: citation.page,
+          ...(citation.sheet ? { sheet: citation.sheet } : {}),
+          ...(citation.cell ? { cell: citation.cell } : {}),
+        }
+      : typeof citation.opinion_id === "number"
+        ? {
+            subdocument_id: caseSubdocumentId(
+              citation.cluster_id,
+              citation.opinion_id,
+            ),
+          }
+        : {};
+  return {
+    quote: citation.quote,
+    ...(citation.verification ? { verification: citation.verification } : {}),
+    target,
+  };
 }
 
 export function panelDocumentFromCitation(
   citation: Citation,
-  includeQuotes = true,
+  includeQuote = true,
 ): PanelDocument {
-  if (citation.document) {
-    if (!includeQuotes) return { ...citation.document, quotes: [] };
-    const citationQuotes =
-      citation.kind === "case"
-        ? citation.quotes
-        : getDocumentCitationQuotes(citation);
-    return {
-      ...citation.document,
-      quotes: citation.document.quotes.map((quote, index) => {
-        const verifiedQuote = citationQuotes[index];
-        return verifiedQuote
-          ? {
-              ...quote,
-              quote: verifiedQuote.quote,
-              ...(verifiedQuote.verification
-                ? { verification: verifiedQuote.verification }
-                : {}),
-            }
-          : quote;
-      }),
-    };
-  }
+  const quote = includeQuote ? citationPanelQuote(citation) : undefined;
+  if (citation.document) return { ...citation.document, quote };
   if (citation.kind === "case") {
     const title = [citation.case_name, citation.citation]
       .filter(Boolean)
@@ -534,59 +555,24 @@ export function panelDocumentFromCitation(
       actions: [
         ...(citation.pdfUrl
           ? [
-              {
-                type: "download" as const,
-                url: citation.pdfUrl,
-                label: "Download",
-              },
+              { type: "download" as const, url: citation.pdfUrl },
             ]
           : []),
         ...(citation.url
           ? [
-              {
-                type: "link" as const,
-                url: citation.url,
-                label: "Link",
-                title: "Link",
-              },
+              { type: "link" as const, url: citation.url },
             ]
           : []),
       ],
-      quotes: includeQuotes
-        ? citation.quotes.map((quote) => ({
-            quote: quote.quote,
-            ...(quote.verification ? { verification: quote.verification } : {}),
-            target: {
-              ...(typeof quote.opinionId === "number"
-                ? {
-                    subdocument_id: legacyCaseSubdocumentId(
-                      citation.cluster_id,
-                      quote.opinionId,
-                    ),
-                  }
-                : {}),
-            },
-          }))
-        : [],
+      quote,
     };
   }
-  const quotes = getDocumentCitationQuotes(citation);
   return {
     document_id: citation.document_id,
     title: citation.filename,
     type: panelDocumentType(citation.filename),
     metadata: [],
-    quotes: includeQuotes
-      ? quotes.map((quote) => ({
-          quote: quote.quote,
-          ...(quote.verification ? { verification: quote.verification } : {}),
-          target: {
-            page: quote.page,
-            ...(quote.sheet ? { sheet: quote.sheet } : {}),
-            ...(quote.cell ? { cell: quote.cell } : {}),
-          },
-        }))
-      : [],
+    quote,
     version_id: citation.version_id ?? null,
     version_number: citation.version_number ?? null,
   };
@@ -607,7 +593,7 @@ export function panelDocumentFromCaseEvent(
     url: event.url,
     pdfUrl: event.pdfUrl,
     dateFiled: event.dateFiled,
-    quotes: [],
+    quote: "",
   });
 }
 
@@ -652,16 +638,8 @@ export function expandDocumentQuoteEntry(entry: {
   return [{ page: pageNum, quote: entry.quote }];
 }
 
-function getDocumentCitationQuotes(a: Citation): DocumentCitationQuote[] {
-  if (a.kind === "case") return [];
-  if (Array.isArray(a.quotes) && a.quotes.length) {
-    return a.quotes.filter((entry) => entry.quote.trim().length > 0);
-  }
-  return [{ page: a.page, quote: a.quote, sheet: a.sheet, cell: a.cell }];
-}
-
 /**
- * Format the page(s) of a citation for display, e.g. "Page 3" or "Page 41-42".
+ * Format the page or pages of a citation for display, e.g. "Page 3" or "Page 41-42".
  * Spreadsheets have no meaningful page locator, so this returns "" for them —
  * callers join with `.filter(Boolean)` so the locator is simply omitted.
  */
@@ -669,43 +647,17 @@ export function formatCitationPage(a: Citation): string {
   if (a.kind === "case") {
     return a.citation || a.case_name || `Case ${a.cluster_id}`;
   }
-  const quotes = getDocumentCitationQuotes(a);
-  // Spreadsheets are located by cell, e.g. "Sheet1!B7" (or several).
+  // Spreadsheets are located by cell, e.g. "Sheet1!B7".
   if (isSpreadsheetFilename(a.filename)) {
-    const cells = Array.from(
-      new Set(
-        quotes.map((q) => formatCellLocator(q.sheet, q.cell)).filter(Boolean),
-      ),
-    );
-    return cells.join(", ");
+    return formatCellLocator(a.sheet, a.cell);
   }
-  const pages = Array.from(
-    new Set(quotes.map((q) => String(q.page)).filter(Boolean)),
-  );
-  if (pages.length > 1) return `Pages ${pages.join(", ")}`;
-  if (pages.length === 1) return `Page ${pages[0]}`;
   return `Page ${a.page}`;
 }
 
-/**
- * Reader-friendly version of a single raw quote: replaces [[PAGE_BREAK]] with
- * "...". Spreadsheet quotes now carry plain cell values, so no stripping.
- */
-function cleanCitationQuoteText(rawQuote: string): string {
-  return rawQuote.replaceAll(PAGE_BREAK_SENTINEL, "...");
-}
-
-/** Produce a reader-friendly version of the quote (replaces [[PAGE_BREAK]] with "..."). */
+/** A reader-friendly version of the quote (replaces [[PAGE_BREAK]] with "..."). */
 export function displayCitationQuote(a: Citation): string {
-  if (a.kind === "case") {
-    return a.quotes
-      .map((q) => q.quote.replaceAll(PAGE_BREAK_SENTINEL, "..."))
-      .join(" / ");
-  }
-  return getDocumentCitationQuotes(a)
-    .map((q) => cleanCitationQuoteText(q.quote))
-    .filter(Boolean)
-    .join(" / ");
+  // Cases cited before citations held one quote were saved without `quote`.
+  return (a.quote ?? "").replaceAll(PAGE_BREAK_SENTINEL, "...");
 }
 
 // Tabular Review
@@ -742,7 +694,7 @@ export interface TabularReview {
   columns_config: ColumnConfig[] | null;
   document_ids?: string[] | null;
   document_grouping?: "document" | "folder";
-  workflow_id: string | null;
+  skill_id: string | null;
   practice?: string | null;
   /** Server-set: true when the requesting user is the review's creator. */
   is_owner?: boolean;
@@ -789,9 +741,9 @@ export interface TabularReviewRow {
   source_document_ids: string[];
 }
 
-// Workflows
+// Skills
 
-export interface WorkflowOpenSourceSubmission {
+export interface SkillOpenSourceSubmission {
   id: string;
   status: "pending" | "approved" | "rejected";
   submitted_at: string;
@@ -799,20 +751,20 @@ export interface WorkflowOpenSourceSubmission {
   reviewed_at?: string | null;
 }
 
-export interface OpenSourceWorkflowResponse extends WorkflowOpenSourceSubmission {
+export interface OpenSourceSkillResponse extends SkillOpenSourceSubmission {
   mode: "created" | "updated";
 }
 
-export type OpenSourceWorkflowContributorMode = "named" | "anonymous";
+export type OpenSourceSkillContributorMode = "named" | "anonymous";
 
-export interface WorkflowContributor {
+export interface SkillContributor {
   name: string;
   organisation: string | null;
   role: string | null;
   linkedin: string | null;
 }
 
-export interface Workflow {
+export interface Skill {
   id: string;
   user_id: string | null;
   org_id?: string | null;
@@ -826,7 +778,7 @@ export interface Workflow {
     title: string;
     description: string | null;
     type: "assistant" | "tabular";
-    contributors: WorkflowContributor[];
+    contributors: SkillContributor[];
     language: string;
     version: string | null;
     practice: string | null;
@@ -840,15 +792,17 @@ export interface Workflow {
   created_at: string;
   shared_by_name?: string | null;
   allow_edit?: boolean;
+  /** Detail responses distinguish publication from delegated ownership. */
+  allow_publish?: boolean;
   is_owner?: boolean;
   access_role?: "owner" | "editor" | "viewer";
-  open_source_submission?: WorkflowOpenSourceSubmission | null;
+  open_source_submission?: SkillOpenSourceSubmission | null;
 }
 
 export interface QuickAction {
   id: string;
   user_id: string;
-  workflow_id: string;
+  skill_id: string;
   name: string;
   prompt: string;
   document_upload: boolean;
@@ -857,10 +811,10 @@ export interface QuickAction {
   sort_order: number;
   created_at: string;
   updated_at: string;
-  workflow: { id: string; title: string };
+  skill: { id: string; title: string };
 }
 
-export interface WorkflowAddon {
+export interface SkillAddon {
   id: string;
   addon_key: string;
   pack_key: string | null;
@@ -873,7 +827,7 @@ export interface WorkflowAddon {
   type: "assistant" | "tabular";
   prompt_md?: string | null;
   columns_config?: ColumnConfig[] | null;
-  contributors: WorkflowContributor[];
+  contributors: SkillContributor[];
   language: string;
   practice: string | null;
   jurisdictions: string[] | null;
@@ -911,6 +865,7 @@ export interface ChatDetailOut {
 }
 
 export interface TabularReviewDetailOut {
+  cell_revision?: string;
   review: TabularReview;
   cells: TabularCell[];
   rows: TabularReviewRow[];

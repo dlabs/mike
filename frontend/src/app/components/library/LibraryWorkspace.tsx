@@ -25,10 +25,11 @@ import type {
 } from "@/app/components/documents/DocTable";
 import { HeaderActionsMenu } from "@/app/components/shared/HeaderActionsMenu";
 import { PageHeader } from "@/app/components/shared/PageHeader";
+import { OpenPage } from "@/app/components/shared/PageSheet";
 import { SelectionActionsMenu } from "@/app/components/shared/SelectionActionsMenu";
 import { TableToolbar } from "@/app/components/shared/TableToolbar";
 import { DocumentUploadMenu } from "@/app/components/shared/DocumentUploadMenu";
-import { TabPillButtonUI } from "@/shared/ui/TabPillButtonUI";
+import { TabPillButtonUI } from "@mike/ui";
 import {
   bulkDeleteLibraryDocuments,
     createLibraryFolder,
@@ -55,6 +56,7 @@ import type { Document } from "@/app/components/shared/types";
 import { useDebouncedValue } from "@/app/hooks/useDebouncedValue";
 import { notifyError } from "@/app/lib/userFacingError";
 import { useAssignLatest } from "@/app/hooks/useLatestRef";
+import { documentCountsByFolder } from "./documentCountsByFolder";
 
 type LibraryViewCollection = {
     documents: Document[];
@@ -262,14 +264,7 @@ export function LibraryWorkspaceProvider({
           ...prev,
           [kind]: {
             [ROOT_LEVEL_KEY]: root.documents.length,
-            ...Object.fromEntries(
-              loadedFolderIds.map((folderId) => [
-                folderId,
-                documents.filter(
-                  (document) => (document.folder_id ?? null) === folderId,
-                ).length,
-              ]),
-            ),
+            ...documentCountsByFolder(documents, loadedFolderIds),
           },
         }));
             } catch (error) {
@@ -1011,7 +1006,7 @@ export function LibraryCollectionPage({
     );
 
     return (
-        <div className="flex h-full min-h-0 flex-col">
+        <OpenPage>
             <PageHeader
                 breadcrumbs={[
                     {
@@ -1150,6 +1145,6 @@ export function LibraryCollectionPage({
                     canDo={NO_ROLE_MODEL}
                 />
             </div>
-        </div>
+        </OpenPage>
     );
 }

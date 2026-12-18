@@ -1,11 +1,12 @@
 // conversion transport — implementation behind the module facade.
 import { Worker, type Job } from "bullmq";
 import { runIsolated } from "../lib/dbq/jobScope";
-import { getRedisConnection } from "../lib/queue/connection";
+import { getRedisConnection, watchQueueErrors } from "../lib/queue/connection";
 import { reportError } from "../lib/observability/sentry";
 import { CONVERSION_QUEUE, type ConversionJobData } from "../lib/queue/conversionQueue";
 import { createServerSupabase } from "../lib/supabase";
 import { runConversionJob, setDocumentTerminalStatus } from "../modules/documents/documents.service";
+import { log } from "../lib/log";
 
 /** True once a job has exhausted its retries (BullMQ 'failed', no attempts left). */
 export function isPermanentFailure(job: Job<ConversionJobData>): boolean {
@@ -34,9 +35,9 @@ export function createConversionWorker(): Worker<ConversionJobData> {
             maxStalledCount: 2,
         },
     );
+    watchQueueErrors(worker, "worker");
     worker.on("stalled", (jobId) => {
-        console.warn(
-            "[conversion-worker] job stalled; will be re-queued",
+        log.warn("conversion-worker", "job stalled; will be re-queued",
             { jobId },
         );
     });

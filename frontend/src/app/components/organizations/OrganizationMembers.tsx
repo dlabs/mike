@@ -17,6 +17,7 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useWorkspace } from "@/app/contexts/WorkspaceContext";
 import { PageHeader } from "@/app/components/shared/PageHeader";
+import { OpenPage } from "@/app/components/shared/PageSheet";
 import { TableLoadMoreRow } from "@/app/components/shared/TableLoadMoreRow";
 import { TableToolbar } from "@/app/components/shared/TableToolbar";
 import { HeaderActionsMenu } from "@/app/components/shared/HeaderActionsMenu";
@@ -51,7 +52,7 @@ import {
   DropdownContent,
   DropdownItem,
   DropdownTrigger,
-} from "@/shared/ui/dropdown";
+} from "@mike/ui";
 import { LIQUID_GLASS_HOVER_CLASS } from "@/app/components/ui/liquid-surface";
 import {
   getOrg,
@@ -72,6 +73,8 @@ import {
 import { userFacingApiError } from "@/app/lib/userFacingError";
 import { OrganizationDepartedMembers } from "./OrganizationDepartedMembers";
 import { InviteOrganizationMemberModal } from "./OrganizationModals";
+import { useIdSet } from "@/app/hooks/useIdSet";
+import { organizationAreaName } from "@/app/lib/organizationAreaName";
 
 /** The roster's fixed order: who decides, who runs it, everybody else. */
 const ROLE_ORDER: Record<OrgRole, number> = { owner: 0, admin: 1, member: 2 };
@@ -146,9 +149,16 @@ export function OrganizationMembers({
   orgId,
   onViewerRoleChanged,
   initialTab = "all",
+  areaName: areaNameProp,
 }: {
   orgId: string;
   onViewerRoleChanged?: () => void;
+  /**
+   * What the caller calls the organization's area (organizationAreaName),
+   * from the settings around the page, which know it before the roster has
+   * loaded.
+   */
+  areaName?: string;
   /** Opens on the Departed view, for a link that leads straight to it. */
   initialTab?: "all" | "departed";
 }) {
@@ -164,6 +174,7 @@ export function OrganizationMembers({
   const [inviteOpen, setInviteOpen] = useState(false);
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [selectedMemberIds, setSelectedMemberIds] = useState<string[]>([]);
+  const selectedMemberIdSet = useIdSet(selectedMemberIds);
   const [search, setSearch] = useState("");
   const [rosterTab, setRosterTab] = useState<RosterTab>(initialTab);
   const [removeSelectedOpen, setRemoveSelectedOpen] = useState(false);
@@ -279,6 +290,7 @@ export function OrganizationMembers({
 
   const viewerRole = org?.role ?? null;
   const isAdmin = isOrgAdmin(viewerRole);
+  const areaName = areaNameProp ?? organizationAreaName(viewerRole);
   // The Departed view is its owners' alone: nobody else is offered the tab,
   // and a link to it opens the roster for them.
   const tabs = viewerRole === "owner" ? OWNER_TABS : ROSTER_TABS;
@@ -383,7 +395,7 @@ export function OrganizationMembers({
   function requestRemoveSelected() {
     if (!isAdmin || selectedMemberIds.length === 0) return;
     const selectedMembers = members.filter((member) =>
-      selectedMemberIds.includes(member.id),
+      selectedMemberIdSet.has(member.id),
     );
     if (selectedMembers.some((member) => member.user_id === user?.id)) {
       setActionError("Use Leave organization to remove yourself.");
@@ -403,14 +415,17 @@ export function OrganizationMembers({
   }
 
   function finishRemoveSelected(result: MemberDepartureResult) {
-    const removedIds = members
-      .filter((member) => result.removedUserIds.includes(member.user_id))
-      .map((member) => member.id);
+    const removedUserIds = new Set(result.removedUserIds);
+    const removedIds = new Set(
+      members
+        .filter((member) => removedUserIds.has(member.user_id))
+        .map((member) => member.id),
+    );
     setMembers((current) =>
-      current.filter((member) => !removedIds.includes(member.id)),
+      current.filter((member) => !removedIds.has(member.id)),
     );
     setSelectedMemberIds((current) =>
-      current.filter((id) => !removedIds.includes(id)),
+      current.filter((id) => !removedIds.has(id)),
     );
     if (result.error) {
       setActionError(
@@ -429,7 +444,7 @@ export function OrganizationMembers({
   ) {
     const appliesToSelection =
       member &&
-      selectedMemberIds.includes(member.id) &&
+      selectedMemberIdSet.has(member.id) &&
       selectedMemberIds.length > 1 &&
       isAdmin;
     if (!appliesToSelection && (!member || !canRemove(member))) return null;
@@ -458,14 +473,14 @@ export function OrganizationMembers({
     ) : null;
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+    <OpenPage>
       <PageHeader
         loading={loading}
         breadcrumbs={[
           {
-            label: "Organization",
+            label: areaName,
             onClick: () => router.push(`/organizations/${orgId}/settings`),
-            title: "Back to Organization",
+            title: `Back to ${areaName}`,
           },
           { label: "Members", cursor: "text" },
         ]}
@@ -563,6 +578,7 @@ export function OrganizationMembers({
       {removeMember ? (
         <MemberDepartureDialog
           orgId={orgId}
+          areaName={areaName}
           departing={[removeMember]}
           leaving={removeMember.user_id === user?.id}
           members={members}
@@ -603,8 +619,9 @@ export function OrganizationMembers({
       {removeSelectedOpen ? (
         <MemberDepartureDialog
           orgId={orgId}
+          areaName={areaName}
           departing={members.filter((member) =>
-            selectedMemberIds.includes(member.id),
+            selectedMemberIdSet.has(member.id),
           )}
           members={members}
           onCancel={() => setRemoveSelectedOpen(false)}
@@ -617,7 +634,7 @@ export function OrganizationMembers({
         message={actionError}
         onClose={() => setActionError(null)}
       />
-    </div>
+    </OpenPage>
   );
 }
 
@@ -656,6 +673,7 @@ function PeopleTable({
   onRemove: (member: OrgMember) => void;
   renderActions: (member: OrgMember, close?: () => void) => ReactNode;
 }) {
+  const selectedMemberIdSet = useIdSet(selectedMemberIds);
   const [sort, setSort] = useState<{
     key: "name" | "email" | "added";
     direction: TableSortDirection;
@@ -712,10 +730,10 @@ function PeopleTable({
     }));
   const allSelected =
     visibleMembers.length > 0 &&
-    visibleMembers.every((member) => selectedMemberIds.includes(member.id));
+    visibleMembers.every((member) => selectedMemberIdSet.has(member.id));
   const someSelected =
     !allSelected &&
-    visibleMembers.some((member) => selectedMemberIds.includes(member.id));
+    visibleMembers.some((member) => selectedMemberIdSet.has(member.id));
 
   function setSortFor(
     key: "name" | "email" | "added",
@@ -727,9 +745,10 @@ function PeopleTable({
 
   function toggleAllVisible() {
     const visibleIds = visibleMembers.map((member) => member.id);
+    const visibleIdSet = new Set(visibleIds);
     onSelectedMemberIdsChange((current) =>
       allSelected
-        ? current.filter((id) => !visibleIds.includes(id))
+        ? current.filter((id) => !visibleIdSet.has(id))
         : [...new Set([...current, ...visibleIds])],
     );
   }
@@ -852,7 +871,7 @@ function PeopleTable({
             const assignableRoles = canManageOrgRole(viewerRole, member.role)
               ? ORG_ROLES.filter((role) => canManageOrgRole(viewerRole, role))
               : [];
-            const isSelected = selectedMemberIds.includes(member.id);
+            const isSelected = selectedMemberIdSet.has(member.id);
             return (
               <TableRow
                 key={member.id}

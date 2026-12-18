@@ -1,11 +1,12 @@
 // Sequential requests reuse parser imports. No database or application boot.
 import { EXTRACTION_OPS, type ExtractionOp } from "./ops";
 import { EXTRACTION_MAX_TEXT_BYTES, ExtractionLimitError, isAllocationFailure } from "./limits";
+import { extractionFailureToWire } from "./failure";
 
-process.on("message", (request: { op: ExtractionOp; bytes: ArrayBuffer; fileType: string }) => {
+process.on("message", (request: { op: ExtractionOp; bytes: ArrayBuffer; fileType: string; maxExpandedBytes?: number }) => {
   void (async () => {
     try {
-      const result = await EXTRACTION_OPS[request.op](request.bytes, request.fileType);
+      const result = await EXTRACTION_OPS[request.op](request.bytes, request.fileType, request.maxExpandedBytes);
       const text = typeof result === "string" ? result : result.text;
       // Bound IPC output before it can allocate a large string in the parent.
       if (Buffer.byteLength(text) > EXTRACTION_MAX_TEXT_BYTES) {
@@ -14,10 +15,12 @@ process.on("message", (request: { op: ExtractionOp; bytes: ArrayBuffer; fileType
       process.send?.({ ok: true, result });
     } catch (error) {
       const limited = error instanceof ExtractionLimitError || isAllocationFailure(error);
-      process.send?.({
-        ok: false, limited,
-        message: limited ? "parser resource budget exceeded" : error instanceof Error ? error.message : "document extraction failed",
-      });
+      // A thrown Error does not survive IPC as itself; send its labels, and
+      // whether the parser rejected the bytes, so the parent can rebuild the
+      // same kind and code and a job knows whether to retry.
+      process.send?.(limited
+        ? { ok: false, limited, message: "parser resource budget exceeded" }
+        : { ok: false, limited, ...extractionFailureToWire(error) });
     }
   })();
 });

@@ -33,13 +33,13 @@ import { useAuth } from "@/app/contexts/AuthContext";
 import { useUserProfile } from "@/app/contexts/UserProfileContext";
 import { UserMessage } from "@/app/components/assistant/UserMessage";
 import { AssistantMessage } from "@/app/components/assistant/AssistantMessage";
-import { withDelegationEvents } from "@/app/components/assistant/message/eventUtils";
+import { createProjectMutationSignature } from "./projectMutationSignature";
 import {
     ChatInput,
     type ChatInputHandle,
 } from "@/app/components/assistant/ChatInput";
 import { ChatInputPrompt } from "@/app/components/assistant/ChatInputPrompt";
-import { ResponseSelectionMenuUI } from "@/shared/ui/ResponseSelectionMenuUI";
+import { ResponseSelectionMenuUI, MikeIcon } from "@mike/ui";
 import { ChatPanelHeader } from "@/app/components/shared/ChatPanelHeader";
 import { HeaderActionsMenu } from "@/app/components/shared/HeaderActionsMenu";
 import { ApiKeyMissingPopup } from "@/app/components/popups/ApiKeyMissingPopup";
@@ -47,7 +47,6 @@ import {
     getModelProvider,
     providerLabel,
 } from "@/app/lib/modelAvailability";
-import { MikeIcon } from "@/shared/ui/MikeIconUI";
 import type {
     Chat,
     Citation,
@@ -59,7 +58,7 @@ import { can, roleFromLoaded } from "@/app/lib/permissions";
 import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { cn } from "@/app/lib/utils";
 import { userFacingApiError } from "@/app/lib/userFacingError";
-import type { MessageExcerpt } from "@/shared/lib/messageExcerpts";
+import type { MessageExcerpt } from "@mike/client";
 
 const ICON_SIZE = 28;
 const GAP = 14;
@@ -144,7 +143,7 @@ interface Props {
     claimCreated: (chatId: string) => boolean;
     /**
      * The chat beside the primary one. It is not the chat the sidebar
-     * highlights, takes no workflow hand-off, and falls back to a new chat in
+     * highlights, takes no skill hand-off, and falls back to a new chat in
      * place rather than leaving the workspace.
      */
     isSideChat?: boolean;
@@ -168,6 +167,7 @@ interface Props {
     onDocClick: (document: Document) => void;
     onCitationClick: (
         citation: Citation,
+        siblings: Citation[],
         showQuotes?: boolean,
     ) => void | Promise<void>;
     onCaseClick: NonNullable<AssistantMessageProps["onCaseClick"]>;
@@ -281,7 +281,7 @@ export function ProjectChatPanel({
         setNewChatMessages,
         renameChat: renameChatInHistory,
     } = useChatHistoryContext();
-    // A workflow hands its first message to the primary chat only.
+    // A skill hands its first message to the primary chat only.
     const [initialMessages] = useState<Message[]>(
         isSideChat ? [] : (newChatMessages ?? []),
     );
@@ -377,40 +377,8 @@ export function ProjectChatPanel({
     // tell the workspace so the explorer picks up the new/changed files
     // without a manual reload. Keyed by completed mutation events only, so
     // it refetches once the backend has finished persisting the change.
-    const projectMutationSignature = useMemo(() => {
-        const created: string[] = [];
-        const replicated: string[] = [];
-        const edited = new Set<string>();
-        for (const msg of messages) {
-            for (const ev of withDelegationEvents(msg.events ?? [])) {
-                if ("isStreaming" in ev && ev.isStreaming) continue;
-                if (ev.type === "doc_created" && ev.document_id) {
-                    created.push(
-                        `${ev.document_id}:${ev.version_id ?? ""}:${ev.filename}`,
-                    );
-                    continue;
-                }
-                if (ev.type === "doc_replicated") {
-                    for (const c of ev.copies ?? []) {
-                        replicated.push(
-                            `${c.document_id}:${c.version_id}:${c.new_filename}`,
-                        );
-                    }
-                    continue;
-                }
-                if (ev.type === "doc_edited") {
-                    edited.add(
-                        `${ev.document_id}:${ev.version_id ?? ""}:${ev.version_number ?? ""}`,
-                    );
-                }
-            }
-        }
-        return [
-            `created=${created.sort().join(",")}`,
-            `replicated=${replicated.sort().join(",")}`,
-            `edited=${Array.from(edited).sort().join(",")}`,
-        ].join("|");
-    }, [messages]);
+    const mutationSignature = useMemo(() => createProjectMutationSignature(), []);
+    const projectMutationSignature = mutationSignature(messages);
 
     const reportedMutationSignature = useRef(projectMutationSignature);
     useEffect(() => {
@@ -681,6 +649,10 @@ export function ProjectChatPanel({
         }
     }
 
+    const isEditReloading = useCallback((id: string) => !!resolvingEdits[id], [resolvingEdits]);
+    const resolvingDocumentIds = useMemo(() => new Set(Object.values(resolvingEdits)), [resolvingEdits]);
+    const isDocReloading = useCallback((id: string) => resolvingDocumentIds.has(id), [resolvingDocumentIds]);
+
     return (
         <>
             <div
@@ -887,7 +859,7 @@ export function ProjectChatPanel({
                                         <UserMessage
                                             content={msg.content ?? ""}
                                             files={msg.files}
-                                            workflow={msg.workflow}
+                                            skill={msg.skill}
                                             onFileClick={(file) => {
                                                 if (!file.document_id) return;
                                                 onOpenDocument({
@@ -913,13 +885,13 @@ export function ProjectChatPanel({
                                         }
                                         isError={!!msg.error}
                                         citations={msg.citations}
-                                        citationStatus={msg.citationStatus}
                                         activeCitation={activeCitation}
                                         onCitationClick={onCitationClick}
                                         onCaseClick={onCaseClick}
                                         onOpenCitationSource={(citation) => {
                                             void onCitationClick(
                                                 citation,
+                                                [],
                                                 false,
                                             );
                                         }}
@@ -930,14 +902,8 @@ export function ProjectChatPanel({
                                         }
                                         onEditViewClick={onEditViewClick}
                                         onEditResolveStart={onEditResolveStart}
-                                        isEditReloading={(editId) =>
-                                            !!resolvingEdits[editId]
-                                        }
-                                        isDocReloading={(documentId) =>
-                                            Object.values(
-                                                resolvingEdits,
-                                            ).includes(documentId)
-                                        }
+                                        isEditReloading={isEditReloading}
+                                        isDocReloading={isDocReloading}
                                         resolvedEditStatuses={
                                             resolvedEditStatuses
                                         }

@@ -5,13 +5,13 @@ import {
     getProjectPeople,
     listOrgMembers,
     getProject,
-    listWorkflows,
+    listSkills,
     uploadProjectDocuments,
     uploadStandaloneDocuments,
     type OrgMember,
 } from "@/app/lib/mikeApi";
-import { ToastViewportUI, clearToasts } from "@/shared/ui/ToastUI";
-import { UPLOAD_LIMIT_MESSAGES } from "@/shared/api/uploadSessionClient";
+import { ToastViewportUI, clearToasts } from "@mike/ui";
+import { UPLOAD_LIMIT_MESSAGES } from "@mike/client";
 import { UNSUPPORTED_DOCUMENT_WARNING_MESSAGE } from "@/app/lib/documentUploadValidation";
 import type { Document } from "../shared/types";
 import { NewTRModal } from "./NewTRModal";
@@ -20,8 +20,8 @@ vi.mock("@/app/lib/mikeApi", async () => {
     // The upload error copy is real shared code; only the network calls are
     // stubbed, so the modal's failure messages are the ones users would see.
     const uploads = await vi.importActual<
-        typeof import("@/shared/api/uploadSessionClient")
-    >("@/shared/api/uploadSessionClient");
+        typeof import("@mike/client")
+    >("@mike/client");
     class MikeApiError extends Error {
         status = 500;
     }
@@ -32,14 +32,14 @@ vi.mock("@/app/lib/mikeApi", async () => {
         getProject: vi.fn(),
         getProjectPeople: vi.fn(async () => ({ owner: null, members: [] })),
         listOrgMembers: vi.fn(async () => []),
-        listWorkflows: vi.fn(async () => []),
+        listSkills: vi.fn(async () => []),
         uploadProjectDocuments: vi.fn(),
         uploadStandaloneDocuments: vi.fn(),
     };
 });
 
-vi.mock("@/app/contexts/UserProfileContext", () => ({
-    useUserProfile: () => ({
+vi.mock("@/app/contexts/UserProfileContext", () => {
+    const useUserProfile = () => ({
         profile: {
             tabularModel: "gemini-3.8-flash",
             apiKeys: {
@@ -57,8 +57,9 @@ vi.mock("@/app/contexts/UserProfileContext", () => ({
         },
         loading: false,
         apiKeysDegraded: false,
-    }),
-}));
+    });
+    return { useUserProfile, useOptionalUserProfile: useUserProfile };
+});
 
 vi.mock("@/app/contexts/AuthContext", () => ({
     useAuth: () => ({ user: { id: "me", email: "me@firm.test" } }),
@@ -593,8 +594,8 @@ describe("NewTRModal load failures", () => {
         vi.clearAllMocks();
     });
 
-    it("says when the workflow templates could not be loaded", async () => {
-        vi.mocked(listWorkflows).mockRejectedValue(
+    it("says when the skill templates could not be loaded", async () => {
+        vi.mocked(listSkills).mockRejectedValue(
             new TypeError("Failed to fetch"),
         );
 
@@ -607,18 +608,18 @@ describe("NewTRModal load failures", () => {
 
         const alert = await screen.findByRole("alert");
         expect(alert).toHaveTextContent(
-            "Couldn't load the workflow templates",
+            "Couldn't load the skill templates",
         );
         expect(alert).not.toHaveTextContent("Failed to fetch");
 
-        vi.mocked(listWorkflows).mockResolvedValue([]);
+        vi.mocked(listSkills).mockResolvedValue([]);
         fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-        await waitFor(() => expect(listWorkflows).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(listSkills).toHaveBeenCalledTimes(2));
     });
 
     it("says when the chosen project's files could not be loaded", async () => {
         const user = userEvent.setup();
-        vi.mocked(listWorkflows).mockResolvedValue([]);
+        vi.mocked(listSkills).mockResolvedValue([]);
         vi.mocked(getProject).mockRejectedValue(
             Object.assign(new Error("API error: 500"), { status: 500 }),
         );
@@ -648,7 +649,7 @@ describe("NewTRModal load failures", () => {
 
     it("ignores a project's file load that fails after another project was chosen", async () => {
         const user = userEvent.setup();
-        vi.mocked(listWorkflows).mockResolvedValue([]);
+        vi.mocked(listSkills).mockResolvedValue([]);
         let failFirst!: (error: unknown) => void;
         vi.mocked(getProject)
             .mockImplementationOnce(

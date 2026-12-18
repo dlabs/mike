@@ -8,11 +8,11 @@ import {
     useMemo,
     useCallback,
     useRef,
+    type ReactNode,
     type UIEvent,
 } from "react";
 import {
   PanelLeft,
-  Check,
   ChevronsUpDown,
   ChevronDown,
   Loader2,
@@ -22,9 +22,9 @@ import { useUserProfile } from "@/app/contexts/UserProfileContext";
 import { useChatHistoryContext } from "@/app/contexts/ChatHistoryContext";
 import {
     PERSONAL_WORKSPACE,
-    PERSONAL_WORKSPACE_LABEL,
     useWorkspace,
 } from "@/app/contexts/WorkspaceContext";
+import { workspaceMenuOptions, workspaceName } from "@mike/client";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import { SidebarChatItem } from "@/app/components/shared/SidebarChatItem";
@@ -32,14 +32,12 @@ import {
     Dropdown,
     DropdownContent,
     DropdownItem,
-    DropdownLabel,
-    DropdownRadioGroup,
-    DropdownRadioItem,
-    DropdownSeparator,
     DropdownTrigger,
-} from "@/shared/ui/dropdown";
+    WorkspaceMenuUI,
+} from "@mike/ui";
 import { SidebarHeading } from "@/app/components/shared/SidebarHeading";
 import { SidebarLogo } from "@/app/components/shared/SidebarLogo";
+import { WorkspaceMenuIcon } from "@/app/components/shared/WorkspaceMenuIcon";
 import { SidebarProjectItem } from "@/app/components/shared/SidebarProjectItem";
 import {
     ChatSkeuoIcon,
@@ -48,7 +46,7 @@ import {
     LibrarySkeuoIcon,
     TabularReviewSkeuoIcon,
     TabularReviewCompleteIcon,
-    WorkflowSkeuoIcon,
+    SkillSkeuoIcon,
     PlaybookSkeuoIcon,
     OrganizationSkeuoIcon,
     SettingsSkeuoIcon,
@@ -59,6 +57,7 @@ import { notifyError } from "@/app/lib/userFacingError";
 import { useAssignLatest } from "@/app/hooks/useLatestRef";
 import type { Project } from "@/app/components/shared/types";
 import { cn } from "@/app/lib/utils";
+import { organizationAreaName } from "@/app/lib/organizationAreaName";
 import { useAssistantHistoryStatuses } from "@/app/hooks/useAssistantHistoryStatuses";
 import { useSidebarHistory } from "@/app/hooks/useSidebarHistory";
 import { useTabularHistoryStatuses } from "@/app/hooks/useTabularHistoryStatuses";
@@ -72,7 +71,10 @@ import {
     LIQUID_GLASS_HOVER_CLASS,
 } from "@/app/components/ui/liquid-surface";
 
-/** Where a workspace opens: the page the logo leads to. */
+/**
+ * Where a workspace opens after a switch, and where the logo leads when there
+ * is no workspace to switch to.
+ */
 const WORKSPACE_HOME = "/assistant";
 
 const NAV_ITEMS = [
@@ -85,14 +87,16 @@ const NAV_ITEMS = [
         label: "Tabular Review",
         icon: TabularReviewSkeuoIcon,
     },
-    { href: "/workflows", label: "Workflows", icon: WorkflowSkeuoIcon },
+    { href: "/skills", label: "Skills", icon: SkillSkeuoIcon },
     { href: "/playbooks", label: "Playbooks", icon: PlaybookSkeuoIcon },
 ];
 
 const RECENT_PROJECT_PAGE_SIZE = 10;
-const RECENT_PROJECT_LIST_HEIGHT_CLASS = "h-44";
+// A cap, not a fixed height: a few projects take only the room they need,
+// and many scroll, which is what pages in the rest.
+const RECENT_PROJECT_LIST_HEIGHT_CLASS = "max-h-44";
 // Room for an expanded project's recent chats and reviews.
-const RECENT_PROJECT_LIST_EXPANDED_HEIGHT_CLASS = "h-64";
+const RECENT_PROJECT_LIST_EXPANDED_HEIGHT_CLASS = "max-h-64";
 const recentProjectsCache = new Map<
     string,
     { projects: Project[]; hasMore: boolean }
@@ -223,10 +227,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
     } | null>(null);
     const switchWorkspace = (next: string) => {
         if (next === workspaceId) return;
-        const name =
-            next === PERSONAL_WORKSPACE
-                ? PERSONAL_WORKSPACE_LABEL
-                : (organizations?.find((org) => org.id === next)?.name ?? "");
+        const name = workspaceName(next, organizations);
         if (pathname === WORKSPACE_HOME) {
             pendingWorkspaceRef.current = null;
             setWorkspace(next);
@@ -249,19 +250,6 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
     // switch never paints the previous workspace's matters from cache.
     const projectsCacheKey = userId ? `${userId}:${workspaceId ?? ""}` : null;
     const projectsRequestRef = useRef(0);
-    // The switcher only exists for somebody who has more than one place to
-    // be. With no organizations there is nothing to choose between, and the
-    // menu stays exactly as it was.
-    const workspaceOptions =
-        workspaceId && organizations && organizations.length > 0
-            ? [
-                  { id: PERSONAL_WORKSPACE, name: PERSONAL_WORKSPACE_LABEL },
-                  ...organizations.map((org) => ({
-                      id: org.id,
-                      name: org.name,
-                  })),
-              ]
-            : null;
     // The sidebar is headed by whose work it is showing: the organization's
     // name in its workspace, and plain "Mike" for personal work. `null` while
     // a remembered organization's name is still loading — saying "Mike" for
@@ -273,6 +261,10 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
             organizations === null
           ? null
           : "Mike";
+    // The logo is where the workspace is switched; with no organization to
+    // switch to, it is only the way home.
+    const canSwitchWorkspace =
+        !!workspaceId && workspaceMenuOptions(organizations) !== null;
     const [recentProjects, setRecentProjects] = useState<Project[] | null>(
         null,
     );
@@ -469,6 +461,41 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
 
     if (!user) return null;
 
+    // The logo and the workspace's name, at the top of the open sidebar,
+    // with anything that follows the name (the switcher's chevron).
+    const renderSidebarMark = (trailing?: ReactNode) => (
+        <>
+            {/* Fades in with the section buttons: at the start of the opening
+                the sidebar is still narrow, and the logo sat over the toggle.
+                100ms in, the toggle has already moved well clear of it. */}
+            <span
+                data-slot="sidebar-logo"
+                className={cn(
+                    "flex shrink-0",
+                    shouldAnimate && "sidebar-fade-in",
+                )}
+            >
+                <SidebarLogo organization={activeOrganization} />
+            </span>
+            {sidebarHeading === null ? (
+                <span
+                    data-slot="sidebar-heading-loading"
+                    role="status"
+                    aria-label="Loading workspace"
+                    className={cn("h-5 w-28 rounded bg-gray-200", shouldAnimate ? "sidebar-heading-enter" : "animate-pulse")}
+                />
+            ) : (
+                <SidebarHeading
+                    name={sidebarHeading}
+                    className={
+                        shouldAnimate ? "sidebar-heading-enter" : undefined
+                    }
+                    trailing={trailing}
+                />
+            )}
+        </>
+    );
+
     return (
         <>
             {/* Mobile: tapping outside the expanded sidebar closes it. The
@@ -483,53 +510,92 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
             )}
             <div
                 className={cn(
+                    // Collapsed, it is as wide as one 28px control inside
+                    // the 4px inset and the 1px border on each side.
                     isOpen
-                        ? "w-62 h-[calc(100dvh-1rem)] md:h-[calc(100dvh-1.5rem)]"
-                        : "max-md:hidden w-[46px] md:h-[calc(100dvh-1.5rem)] h-auto pointer-events-none md:pointer-events-auto",
+                        ? "w-60 h-[calc(var(--app-viewport-height)-1rem)] md:h-[calc(var(--app-viewport-height)-1.5rem)]"
+                        : "max-md:hidden w-[38px] md:h-[calc(var(--app-viewport-height)-1.5rem)] h-auto pointer-events-none md:pointer-events-auto",
                     // Collapsed, the ends are full semicircles. The radii are
                     // lengths, not rounded-full, so the change animates with
                     // the width.
-                    isOpen ? "rounded-2xl" : "rounded-[23px]",
-                    "my-2 ml-2 mr-0 md:my-3 md:ml-3 md:mr-0 overflow-visible",
+                    isOpen ? "rounded-2xl" : "rounded-[19px]",
+                    // From md up, where the page sits beside it, every page
+                    // is this 8px from it, whatever it is laid out on, so
+                    // pages do not set a gap of their own on that side.
+                    "my-2 ml-2 mr-0 md:my-3 md:ml-3 md:mr-2 overflow-visible",
                     LIQUID_GLASS_FLOAT_CLASS,
-                    "absolute z-[99] flex shrink-0 flex-col transition-all duration-300 motion-reduce:transition-none md:relative",
+                    // The one inset for everything in the sidebar. The header
+                    // and the account button are their 28px controls' height,
+                    // so the header's middle sits 18px down: level with the
+                    // page title beside it.
+                    "absolute z-[99] flex shrink-0 flex-col p-1 transition-all duration-300 motion-reduce:transition-none md:relative",
                 )}
             >
                 {/* Toggle + Logo */}
+                {/* Fixed at the controls' height: while the sidebar opens, the
+                    name briefly drops to its two-line setting (35px), and a row
+                    that grew with it jolted everything below. It overflows evenly
+                    into the padding instead. */}
                 <div
-                    className={`h-11 shrink-0 items-center justify-between gap-1 px-1.5 ${
+                    className={`h-7 shrink-0 items-center justify-between gap-1 ${
                         !isOpen ? "hidden md:flex" : "flex"
                     }`}
                 >
                     {isOpen && (
-                        <div className="min-w-0 flex-1 px-1.5">
-                            <Link
-                                href="/assistant"
-                                className="flex min-w-0 items-center gap-1.5 hover:opacity-80 transition-opacity"
-                            >
-                                <span className="flex shrink-0 px-px">
-                                    <SidebarLogo
-                                        organization={activeOrganization}
-                                    />
-                                </span>
-                                {sidebarHeading === null ? (
-                                    <span
-                                        data-slot="sidebar-heading-loading"
-                                        role="status"
-                                        aria-label="Loading workspace"
-                                        className={cn("h-5 w-28 rounded bg-gray-200", shouldAnimate ? "sidebar-heading-enter" : "animate-pulse")}
-                                    />
-                                ) : (
-                                    <SidebarHeading
-                                        name={sidebarHeading}
-                                        className={
-                                            shouldAnimate
-                                                ? "sidebar-heading-enter"
-                                                : undefined
-                                        }
-                                    />
-                                )}
-                            </Link>
+                        <div className="min-w-0 flex-1">
+                            {canSwitchWorkspace ? (
+                                <Dropdown>
+                                    <DropdownTrigger asChild>
+                                        {/* Reaches the sidebar's inner edge, its
+                                            own padding keeping the logo 6px in,
+                                            so the menu opens from that edge. */}
+                                        <button
+                                            type="button"
+                                            aria-label="Switch workspace"
+                                            title={sidebarHeading ?? undefined}
+                                            className="flex w-full min-w-0 items-center gap-1.5 px-1.5 text-left transition-opacity hover:opacity-80"
+                                        >
+                                            {renderSidebarMark(
+                                                <ChevronDown
+                                                    aria-hidden="true"
+                                                    className="h-3.5 w-3.5 text-gray-400"
+                                                />,
+                                            )}
+                                        </button>
+                                    </DropdownTrigger>
+                                    {/* As wide as the account menu: the sidebar's
+                                        inner width, which is this button plus
+                                        the 28px toggle and 4px gap beside it. */}
+                                    <DropdownContent
+                                        align="start"
+                                        className="w-[calc(var(--radix-dropdown-menu-trigger-width)+32px)] whitespace-nowrap"
+                                    >
+                                        <WorkspaceMenuUI
+                                            workspaceId={workspaceId}
+                                            organizations={organizations}
+                                            onSelect={switchWorkspace}
+                                            renderIcon={(option) => (
+                                                <WorkspaceMenuIcon
+                                                    organization={
+                                                        organizations?.find(
+                                                            (org) =>
+                                                                org.id ===
+                                                                option.id,
+                                                        ) ?? null
+                                                    }
+                                                />
+                                            )}
+                                        />
+                                    </DropdownContent>
+                                </Dropdown>
+                            ) : (
+                                <Link
+                                    href={WORKSPACE_HOME}
+                                    className="flex min-w-0 items-center gap-1.5 px-1.5 hover:opacity-80 transition-opacity"
+                                >
+                                    {renderSidebarMark()}
+                                </Link>
+                            )}
                         </div>
                     )}
                     <button
@@ -542,22 +608,25 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                         onPointerLeave={() => setToggleHoverSuppressed(false)}
                         aria-label={isOpen ? "Close sidebar" : "Open sidebar"}
                         className={cn(
-                            "group flex h-8 w-8 shrink-0 items-center justify-center transition-[border-radius] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40",
-                            isOpen ? "rounded-md" : "rounded-[16px]",
+                            "group flex h-7 w-7 shrink-0 items-center justify-center transition-[border-radius] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40",
+                            // Concentric with the sidebar's own corner: its
+                            // radius (16px open, 19px collapsed) less the 1px
+                            // border and the 4px inset.
+                            isOpen ? "rounded-[11px]" : "rounded-[14px]",
                             !toggleHoverSuppressed && LIQUID_GLASS_HOVER_CLASS,
                         )}
                         title={isOpen ? "Close sidebar" : "Open sidebar"}
                     >
                         {isOpen ? (
-                            <PanelLeft aria-hidden="true" className="h-4 w-4 shrink-0" />
+                            <PanelLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
                         ) : (
-                            <span aria-hidden="true" className="relative flex h-[18px] w-[18px] items-center justify-center">
+                            <span aria-hidden="true" className="relative flex h-4 w-4 items-center justify-center">
                                 <span className="absolute inset-0 flex items-center justify-center group-hover:invisible group-focus-visible:invisible">
                                     <SidebarLogo
                                         organization={activeOrganization}
                                     />
                                 </span>
-                                <PanelLeft className="invisible h-4 w-4 shrink-0 group-hover:visible group-focus-visible:visible" />
+                                <PanelLeft className="invisible h-3.5 w-3.5 shrink-0 group-hover:visible group-focus-visible:visible" />
                             </span>
                         )}
                     </button>
@@ -568,7 +637,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                     never grows past the screen or slides under the footer. */}
                 <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
                     {/* Nav items */}
-                    <div className="pt-1.5">
+                    <div className="flex flex-col gap-1.5 pt-1.5">
                         {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
                             const isActive =
                                 href === "/assistant"
@@ -578,38 +647,37 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                       : pathname === href ||
                                         pathname.startsWith(href + "/");
                             return (
-                                <div key={href} className="px-1.5 py-0.5">
-                                    <button
-                                        onClick={() => router.push(href)}
-                                        title={!isOpen ? label : ""}
-                                        className={cn(
-                                            "w-full h-8 flex items-center gap-2 px-2 py-2 rounded-md transition-colors text-left",
+                                <button
+                                    key={href}
+                                    onClick={() => router.push(href)}
+                                    title={!isOpen ? label : ""}
+                                    className={cn(
+                                        "w-full h-7 flex items-center gap-2 px-1.5 rounded-md transition-colors text-left",
+                                        isActive
+                                            ? `${LIQUID_GLASS_SELECTED_CLASS} text-gray-900`
+                                            : `text-gray-700 ${LIQUID_GLASS_HOVER_CLASS}`,
+                                        !isOpen ? "hidden md:flex" : "flex",
+                                    )}
+                                >
+                                    <Icon
+                                        className={`h-4 w-4 flex-shrink-0 ${
                                             isActive
-                                                ? `${LIQUID_GLASS_SELECTED_CLASS} text-gray-900`
-                                                : `text-gray-700 ${LIQUID_GLASS_HOVER_CLASS}`,
-                                            !isOpen ? "hidden md:flex" : "flex",
-                                        )}
-                                    >
-                                        <Icon
-                                            className={`h-4 w-4 flex-shrink-0 ${
-                                                isActive
-                                                    ? "text-gray-900"
-                                                    : "text-black"
+                                                ? "text-gray-900"
+                                                : "text-black"
+                                        }`}
+                                    />
+                                    {isOpen && (
+                                        <span
+                                            className={`text-sm font-medium ${
+                                                shouldAnimate
+                                                    ? "sidebar-fade-in-2"
+                                                    : ""
                                             }`}
-                                        />
-                                        {isOpen && (
-                                            <span
-                                                className={`text-sm font-medium ${
-                                                    shouldAnimate
-                                                        ? "sidebar-fade-in-2"
-                                                        : ""
-                                                }`}
-                                            >
-                                                {label}
-                                            </span>
-                                        )}
-                                    </button>
-                                </div>
+                                        >
+                                            {label}
+                                        </span>
+                                    )}
+                                </button>
                             );
                         })}
                     </div>
@@ -620,7 +688,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                             <div>
                                 <button
                                     onClick={() => setProjectsCollapsed((v) => !v)}
-                                    className={`mb-2 flex w-full items-center justify-between rounded-md px-3.5 text-xs font-semibold text-gray-500 transition-colors hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40 ${
+                                    className={`mb-2 flex w-full items-center justify-between rounded-md px-1.5 text-xs font-semibold text-gray-500 transition-colors hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40 ${
                                         shouldAnimate ? "sidebar-fade-in" : ""
                                     }`}
                                 >
@@ -637,16 +705,16 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                             anyRecentProjectExpanded
                                                 ? RECENT_PROJECT_LIST_EXPANDED_HEIGHT_CLASS
                                                 : RECENT_PROJECT_LIST_HEIGHT_CLASS,
-                                            "overflow-y-auto transition-[height] duration-200 motion-reduce:transition-none",
+                                            "overflow-y-auto transition-[max-height] duration-200 motion-reduce:transition-none",
                                         )}
                                         onScroll={handleRecentProjectsScroll}
                                     >
                                         {!displayedRecentProjects ? (
-                                            <div className="space-y-1 px-1.5">
+                                            <div className="space-y-1">
                                                 {[50, 65, 45].map((w, i) => (
                                                     <div
                                                         key={i}
-                                                        className="flex h-8 items-center gap-2 rounded-md px-2"
+                                                        className="flex h-7 items-center gap-2 rounded-md px-1.5"
                                                     >
                                                         <div className="flex h-4 w-4 shrink-0 items-center justify-center">
                                                             <div className="h-3.5 w-3.5 rounded bg-gray-200 animate-pulse" />
@@ -662,7 +730,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                             </div>
                                         ) : displayedRecentProjects.length === 0 ? (
                                             <div
-                                                className={`px-3.5 py-2 text-xs text-gray-500 ${
+                                                className={`px-1.5 py-2 text-xs text-gray-500 ${
                                                     shouldAnimate
                                                         ? "sidebar-fade-in-2"
                                                         : ""
@@ -672,7 +740,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                             </div>
                                         ) : (
                                             <div
-                                                className={`space-y-1 px-1.5 pb-1 ${
+                                                className={`space-y-1 pb-1 ${
                                                     shouldAnimate
                                                         ? "sidebar-fade-in-2"
                                                         : ""
@@ -704,7 +772,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                                     ),
                                                 )}
                                                 {loadingMoreRecentProjects && (
-                                                    <div className="flex h-8 items-center justify-center">
+                                                    <div className="flex h-7 items-center justify-center">
                                                         <Loader2 className="h-3.5 w-3.5 animate-spin text-gray-400" />
                                                     </div>
                                                 )}
@@ -726,7 +794,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                     aria-expanded={!historyCollapsed}
                                     aria-controls="sidebar-history"
                                     onClick={() => setHistoryCollapsed((v) => !v)}
-                                    className={`mb-2 flex w-full items-center justify-between rounded-md px-3.5 text-xs font-semibold text-gray-500 transition-colors hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40 ${
+                                    className={`mb-2 flex w-full items-center justify-between rounded-md px-1.5 text-xs font-semibold text-gray-500 transition-colors hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40 ${
                                         shouldAnimate ? "sidebar-fade-in" : ""
                                     }`}
                                 >
@@ -748,11 +816,11 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                     onScroll={handleHistoryScroll}
                                 >
                                     {history.loading ? (
-                                        <div className="space-y-1.5 px-1.5">
+                                        <div className="space-y-1.5">
                                             {[40, 60, 50, 70, 45].map((w, i) => (
                                                 <div
                                                     key={i}
-                                                    className="flex h-8 items-center gap-2 rounded-md px-2"
+                                                    className="flex h-7 items-center gap-2 rounded-md px-1.5"
                                                 >
                                                     <div className="flex h-4 w-4 shrink-0 items-center justify-center">
                                                         <div className="h-3.5 w-3.5 rounded bg-gray-200 animate-pulse" />
@@ -766,7 +834,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                         </div>
                                     ) : history.items.length === 0 ? (
                                         <div
-                                            className={`text-xs text-gray-500 py-2 px-3.5 ${
+                                            className={`text-xs text-gray-500 py-2 px-1.5 ${
                                                 shouldAnimate
                                                     ? "sidebar-fade-in-2"
                                                     : ""
@@ -777,7 +845,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                     ) : (
                                         <>
                                             <div
-                                                className={`space-y-1.5 px-1.5 ${
+                                                className={`space-y-1.5 ${
                                                     shouldAnimate
                                                         ? "sidebar-fade-in-2"
                                                         : ""
@@ -803,7 +871,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                                                 onClick={() => reviewStatuses.clearStatus(review.id)}
                                                                 aria-current={active ? "page" : undefined}
                                                                 className={cn(
-                                                                    "flex h-8 w-full items-center gap-2 rounded-md px-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40",
+                                                                    "flex h-7 w-full items-center gap-2 rounded-md px-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40",
                                                                     active
                                                                         ? `${LIQUID_GLASS_SELECTED_CLASS} text-gray-900`
                                                                         : `${LIQUID_GLASS_HOVER_CLASS} text-gray-700`,
@@ -886,7 +954,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                                 })}
                                             </div>
                                             {history.loadingMore && (
-                                                <div className="flex h-8 items-center justify-center">
+                                                <div className="flex h-7 items-center justify-center">
                                                     <Loader2 className="h-3.5 w-3.5 animate-spin text-gray-400" />
                                                 </div>
                                             )}
@@ -896,7 +964,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                         <button
                                             type="button"
                                             onClick={() => void history.retry()}
-                                            className="mx-3.5 my-2 rounded text-left text-xs text-gray-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+                                            className="mx-1.5 my-2 rounded text-left text-xs text-gray-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
                                         >
                                             Some history could not be loaded. Try again
                                         </button>
@@ -908,7 +976,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                 </div>
 
                 {/* User Profile */}
-                <div className="shrink-0 p-1">
+                <div className="shrink-0">
                     {user && (
                         <Dropdown
                             open={isDropdownOpen}
@@ -919,11 +987,12 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                 type="button"
                                 aria-label="Account menu"
                                 className={cn(
-                                    "flex h-9 w-full shrink-0 items-center px-[7px] outline-none [transition:border-radius_300ms_cubic-bezier(0.4,0,0.2,1),background-color_150ms,color_150ms] focus-visible:ring-2 focus-visible:ring-blue-500/40 focus-visible:ring-offset-2",
-                                    isOpen ? "rounded-xl" : "rounded-[18px]",
+                                    "flex h-7 w-full shrink-0 items-center px-[3px] outline-none [transition:border-radius_300ms_cubic-bezier(0.4,0,0.2,1),background-color_150ms,color_150ms] focus-visible:ring-2 focus-visible:ring-blue-500/40 focus-visible:ring-offset-2",
+                                    isOpen ? "rounded-xl" : "rounded-[14px]",
                                     !isOpen ? "hidden md:flex" : "",
-                                    pathname.startsWith("/settings") ||
-                                        isDropdownOpen
+                                    // Selected only while its menu is open,
+                                    // not for as long as Settings is.
+                                    isDropdownOpen
                                         ? LIQUID_GLASS_SELECTED_CLASS
                                         : LIQUID_GLASS_HOVER_CLASS,
                                 )}
@@ -956,45 +1025,6 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                       : "w-56",
                               )}
                           >
-                              {workspaceOptions ? (
-                                  <>
-                                      {/* Same inset as the items below,
-                                          so the heading sits over their
-                                          text; normal case, and the size
-                                          and weight of the sidebar's own
-                                          section headings. */}
-                                      <DropdownLabel className="px-2 text-xs font-semibold normal-case tracking-normal">
-                                          Workspace
-                                      </DropdownLabel>
-                                      <DropdownRadioGroup
-                                          aria-label="Workspace"
-                                          value={
-                                              workspaceId ?? PERSONAL_WORKSPACE
-                                          }
-                                          onValueChange={switchWorkspace}
-                                          className="max-h-44 overflow-y-auto"
-                                      >
-                                          {workspaceOptions.map((option) => (
-                                              <DropdownRadioItem
-                                                  key={option.id}
-                                                  value={option.id}
-                                                  className="min-h-8 gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-gray-700"
-                                              >
-                                                  <span className="min-w-0 flex-1 whitespace-normal break-words">
-                                                      {option.name}
-                                                  </span>
-                                                  {option.id === workspaceId ? (
-                                                      <Check
-                                                          aria-hidden="true"
-                                                          className="h-3.5 w-3.5 shrink-0 text-gray-500"
-                                                      />
-                                                  ) : null}
-                                              </DropdownRadioItem>
-                                          ))}
-                                      </DropdownRadioGroup>
-                                      <DropdownSeparator className="my-1" />
-                                  </>
-                              ) : null}
                               <DropdownItem
                                   onSelect={() => router.push("/settings")}
                                   className="h-8 gap-2 rounded-md px-2 py-2 text-sm font-medium text-gray-700 hover:text-gray-700 focus:text-gray-700 data-[selected=true]:text-gray-900 data-[selected=true]:hover:text-gray-900 data-[selected=true]:focus:text-gray-900"
@@ -1016,7 +1046,9 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                       className="h-8 gap-2 rounded-md px-2 py-2 text-sm font-medium text-gray-700 hover:text-gray-700 focus:text-gray-700 data-[selected=true]:text-gray-900 data-[selected=true]:hover:text-gray-900 data-[selected=true]:focus:text-gray-900"
                                   >
                                       <OrganizationSkeuoIcon className="h-4 w-4 text-black" />
-                                      Organization
+                                      {organizationAreaName(
+                                          activeOrganization.role,
+                                      )}
                                   </DropdownItem>
                               ) : null}
                               <DropdownItem

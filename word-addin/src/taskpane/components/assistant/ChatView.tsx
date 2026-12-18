@@ -1,7 +1,9 @@
+import { createMessageEditStateSelector, EMPTY_MESSAGE_EDIT_STATE } from "../../lib/messageEditState";
 import React, {
     useCallback,
     useEffect,
     useLayoutEffect,
+    useMemo,
     useRef,
     useState,
 } from "react";
@@ -11,13 +13,13 @@ import { ChatInput } from "./ChatInput";
 import type { ChatInputHandle } from "./ChatInput";
 import { InitialView } from "./InitialView";
 import { UserMessage } from "./UserMessage";
-import { ResponseSelectionMenuUI } from "@mike/response-selection-menu-ui";
+import { ResponseSelectionMenuUI } from "@mike/ui";
 import type {
     EditDecision,
     ReasoningLevel,
     WordAssistantChatController,
     WordTrackedEditsController,
-    WorkflowAttachment,
+    SkillAttachment,
 } from "../../lib/wordChatTypes";
 import type { WordEditApplyMode } from "../../lib/wordChatSettings";
 import { selectDocumentText } from "../../hooks/useWordDoc";
@@ -48,10 +50,12 @@ interface ChatViewProps
     lastSelectedReasoningLevel: ReasoningLevel;
     onModelSelected: (model: string) => Promise<void>;
     onReasoningSelected: (level: ReasoningLevel) => Promise<void>;
-    selectedWorkflow: WorkflowAttachment | null;
-    onSelectedWorkflowChange: (workflow: WorkflowAttachment | null) => void;
+    selectedSkill: SkillAttachment | null;
+    onSelectedSkillChange: (skill: SkillAttachment | null) => void;
     editApplyMode: WordEditApplyMode;
     onEditApplyModeChange: (mode: WordEditApplyMode) => void;
+    /** Why a chat cannot start in this workspace, shown on the empty chat. */
+    workspaceNotice?: string | null;
 }
 
 /**
@@ -159,10 +163,11 @@ export function ChatView({
     resolveOneEdit,
     resolveMessageEdits,
     acceptAndApplyEdit,
-    selectedWorkflow,
-    onSelectedWorkflowChange,
+    selectedSkill,
+    onSelectedSkillChange,
     editApplyMode,
     onEditApplyModeChange,
+    workspaceNotice = null,
 }: ChatViewProps): React.ReactElement {
     const messagesContainerRef = useRef<HTMLDivElement>(null);
     const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -227,6 +232,8 @@ export function ChatView({
         id: latestUserMessageId,
         content: latestUserMessageContent,
     };
+    const selectMessageEditState = useMemo(createMessageEditStateSelector, []);
+    const messageEditState = useMemo(() => selectMessageEditState(editStateByKey), [editStateByKey, selectMessageEditState]);
     const latestAssistantMessageId =
         latestAssistantIndex > latestUserIndex
             ? (messages[latestAssistantIndex]?.id ?? null)
@@ -725,8 +732,9 @@ export function ChatView({
                     style={{ paddingBottom: composerHeight + 16 }}
                 >
                     <InitialView
+                        notice={workspaceNotice}
                         onSelect={(action) => {
-                            onSelectedWorkflowChange(action.workflow);
+                            onSelectedSkillChange(action.skill);
                             chatInputRef.current?.setDraft(action.prompt);
                         }}
                     />
@@ -756,7 +764,7 @@ export function ChatView({
                                     <UserMessage
                                         content={message.content}
                                         files={message.files}
-                                        workflow={message.workflow}
+                                        skill={message.skill}
                                         playbook={message.playbook}
                                     />
                                 </div>
@@ -775,7 +783,7 @@ export function ChatView({
                                         ? assistantMinHeight
                                         : undefined
                                 }
-                                editStateByKey={editStateByKey}
+                                editStateByKey={messageEditState.get(message.id) ?? EMPTY_MESSAGE_EDIT_STATE}
                                 onApplyEdit={handleApplyEdit}
                                 onViewEdit={handleViewEdit}
                                 onResolveEdit={handleResolveEdit}
@@ -829,8 +837,8 @@ export function ChatView({
                 onReasoningSelected={onReasoningSelected}
                 isResponseLoading={isResponseLoading}
                 requestError={requestError}
-                selectedWorkflow={selectedWorkflow}
-                onSelectedWorkflowChange={onSelectedWorkflowChange}
+                selectedSkill={selectedSkill}
+                onSelectedSkillChange={onSelectedSkillChange}
                 onSubmit={handleChat}
                 onCancel={cancel}
                 onDismissRequestError={dismissRequestError}

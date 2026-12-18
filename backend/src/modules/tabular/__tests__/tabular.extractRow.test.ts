@@ -10,6 +10,8 @@ vi.mock("../tabular.rows", () => ({
     loadRowDocumentText: (...a: unknown[]) => loadRowDocumentText(...a),
 }));
 
+import { tableDb } from "../../../__tests__/helpers/tableDb";
+import { ExtractionParseError } from "../../../lib/extraction/failure";
 import { ExtractionBusyError, ExtractionLimitError } from "../../../lib/extraction/limits";
 import { streamTabularGenerateSync } from "../tabular.generateStream";
 import { extractRowColumns } from "../tabular.extractRow";
@@ -39,9 +41,16 @@ function makeDb() {
                 state.filters[col] = val;
                 return b;
             },
+            in(col: string, vals: unknown[]) {
+                state.filters[col] = vals;
+                return b;
+            },
+            select() {
+                return b;
+            },
             then(onF: (v: unknown) => unknown) {
                 calls.push({ ...state, filters: { ...state.filters } });
-                return Promise.resolve({ data: null, error: null }).then(onF);
+                return Promise.resolve({ data: [{ id: "cell-id" }], error: null }).then(onF);
             },
         };
         return b;
@@ -80,7 +89,7 @@ beforeEach(() => {
 });
 
 describe("extractRowColumns", () => {
-    it.each([new ExtractionLimitError("too large"), new ExtractionBusyError()])(
+    it.each([new ExtractionLimitError("too large"), new ExtractionBusyError(), new ExtractionParseError("extraction.parse_failed", "unreadable docx")])(
         "contains %s to its row and continues the run without querying empty text",
         async (error) => {
             loadRowDocumentText.mockRejectedValueOnce(error);
@@ -93,7 +102,7 @@ describe("extractRowColumns", () => {
             const complete = await streamTabularGenerateSync({
                 db: db as never, reviewId: "rev-1", columns: COLUMNS,
                 rows: Array.from({ length: 5 }, (_, index) => ({ ...ROW, id: `row-${index}` })),
-                cellMap: new Map(), model: "m", apiKeys: {}, generationId: "gen-1",
+                cellMap: new Map(), model: "m", apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" }, generationId: "gen-1",
                 abortSignal: new AbortController().signal, onError,
                 write: (line) => { frames.push(JSON.parse(line.slice(6))); return true; },
             });
@@ -113,8 +122,9 @@ describe("extractRowColumns", () => {
     it("passes reporting ownership to the query for queue work", async () => {
         const cause = new Error("provider unavailable");
         queryTabularAllColumns.mockRejectedValue(cause);
-        const result = await extractRowColumns({ db: makeDb() as never, reviewId: "rev-1", row: ROW, columns: COLUMNS, existingByColumn: new Map(), model: "m", apiKeys: {}, sink: sinkSpy(), reportFailure: false });
-        expect(queryTabularAllColumns.mock.calls[0]?.[8]).toBe(false);
+        const result = await extractRowColumns({ db: makeDb() as never, reviewId: "rev-1", row: ROW, columns: COLUMNS, existingByColumn: new Map(), model: "m", apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" }, sink: sinkSpy(), reportFailure: false });
+        expect(queryTabularAllColumns.mock.calls[0]?.[5]).toEqual({ userId: "user-1", orgId: null, surface: "tabular_extract" });
+        expect(queryTabularAllColumns.mock.calls[0]?.[9]).toBe(false);
         expect(result.error).toBe(cause);
         expect(result.missing.length).toBeGreaterThan(0);
     });
@@ -135,17 +145,18 @@ describe("extractRowColumns", () => {
             columns: COLUMNS,
             existingByColumn: new Map(), // no cells yet
             model: "m",
-            apiKeys: {},
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
             sink,
         });
 
         expect(out.processed).toHaveLength(2);
         expect([...out.received].sort()).toEqual([0, 1]);
         expect(out.missing).toEqual([]);
-        // new cells are inserted with the row identity attached
+        // new cells are inserted together, with the row identity attached
         const inserts = db.calls.filter((c) => c.op === "insert");
-        expect(inserts).toHaveLength(2);
-        expect(inserts[0].payload).toMatchObject({
+        expect(inserts).toHaveLength(1);
+        expect((inserts[0].payload as unknown as unknown[])).toHaveLength(2);
+        expect((inserts[0].payload as unknown as unknown[])[0]).toMatchObject({
             review_id: "rev-1",
             row_id: "row-1",
             document_id: "doc-1",
@@ -172,7 +183,7 @@ describe("extractRowColumns", () => {
                 [1, { id: "c1", status: "done", content: "{}" }],
             ]),
             model: "m",
-            apiKeys: {},
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
             sink,
         });
 
@@ -201,7 +212,7 @@ describe("extractRowColumns", () => {
                 [1, { id: "c1", status: "pending", content: null }],
             ]),
             model: "m",
-            apiKeys: {},
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
             sink,
         });
 
@@ -225,7 +236,7 @@ describe("extractRowColumns", () => {
                 columns: COLUMNS,
                 existingByColumn: new Map(),
                 model: "m",
-                apiKeys: {},
+                apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
                 sink: sinkSpy(),
             });
 
@@ -247,6 +258,23 @@ describe("extractRowColumns", () => {
 });
 
 describe("extractRowColumns generation isolation", () => {
+    it("marks a row's cells generating in two writes, not one per column", async () => {
+        const columns = Array.from({ length: 10 }, (_, index) => ({ index, name: `C${index}`, prompt: "p" }));
+        let writesBeforeModel = -1;
+        const db = makeDb();
+        queryTabularAllColumns.mockImplementation(async () => {
+            writesBeforeModel = db.calls.length;
+        });
+        await extractRowColumns({
+            db: db as never, reviewId: "rev-1", row: ROW, columns,
+            existingByColumn: new Map(columns.slice(0, 5).map((col) => [col.index, { id: `c${col.index}`, status: "pending" }])),
+            model: "m", apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" }, sink: sinkSpy(), generationId: "gen-1",
+        });
+        expect(writesBeforeModel).toBe(2);
+        expect(db.calls[0].filters).toMatchObject({ id: ["c0", "c1", "c2", "c3", "c4"], generation_id: "gen-1" });
+        expect((db.calls[1].payload as unknown as unknown[]).length).toBe(5);
+    });
+
     it("stamps every write with the generation id and guards the terminal one", async () => {
         queryTabularAllColumns.mockImplementation(
             async (_m, _f, _t, cols, onResult) => {
@@ -265,7 +293,7 @@ describe("extractRowColumns generation isolation", () => {
                 [0, { id: "c0", status: "pending", content: null }],
             ]),
             model: "m",
-            apiKeys: {},
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
             sink,
             generationId: "gen-1",
         });
@@ -278,7 +306,7 @@ describe("extractRowColumns generation isolation", () => {
         // A brand-new cell carries the stamp from birth.
         const inserts = db.calls.filter((c) => c.op === "insert");
         expect(inserts).toHaveLength(1);
-        expect(inserts[0].payload).toMatchObject({ generation_id: "gen-1" });
+        expect((inserts[0].payload as unknown as unknown[])[0]).toMatchObject({ generation_id: "gen-1" });
 
         const done = db.calls.filter(
             (c) => c.op === "update" && c.payload?.status === "done",
@@ -305,7 +333,7 @@ describe("extractRowColumns generation isolation", () => {
             columns: COLUMNS,
             existingByColumn: new Map(),
             model: "m",
-            apiKeys: {},
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
             sink,
             abortSignal: aborted,
         });
@@ -337,46 +365,8 @@ describe("extractRowColumns generation isolation", () => {
                 generation_id: null as string | null,
             },
         ];
-        const db = {
-            from() {
-                const state: {
-                    payload?: Record<string, unknown>;
-                    filters: Record<string, unknown>;
-                } = { filters: {} };
-                const b: Record<string, unknown> = {
-                    update(payload: Record<string, unknown>) {
-                        state.payload = payload;
-                        return b;
-                    },
-                    insert() {
-                        return Promise.resolve({ data: null, error: null });
-                    },
-                    eq(col: string, val: unknown) {
-                        state.filters[col] = val;
-                        return b;
-                    },
-                    then(onF: (v: unknown) => unknown) {
-                        if (state.payload)
-                            for (const row of rows) {
-                                const matches = Object.entries(
-                                    state.filters,
-                                ).every(
-                                    ([col, val]) =>
-                                        (row as Record<string, unknown>)[
-                                            col
-                                        ] === val,
-                                );
-                                if (matches) Object.assign(row, state.payload);
-                            }
-                        return Promise.resolve({
-                            data: null,
-                            error: null,
-                        }).then(onF);
-                    },
-                };
-                return b;
-            },
-        };
+        const { db } = tableDb({ tabular_cells: rows });
+        const sink = sinkSpy();
 
         queryTabularAllColumns.mockImplementation(
             async (_m, _f, _t, cols, onResult) => {
@@ -386,7 +376,7 @@ describe("extractRowColumns generation isolation", () => {
         );
 
         await extractRowColumns({
-            db: db as never,
+            db,
             reviewId: "rev-1",
             row: ROW,
             columns: [COLUMNS[0]],
@@ -395,14 +385,50 @@ describe("extractRowColumns generation isolation", () => {
                 [0, { id: "c0", status: "pending", content: null }],
             ]),
             model: "m",
-            apiKeys: {},
-            sink: sinkSpy(),
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
+            sink,
             generationId: "gen-1",
         });
 
+        expect(sink.done).not.toHaveBeenCalled();
         expect(rows[0].status).toBe("done");
         expect(rows[0].content).toBe(JSON.stringify({ summary: "G2 WINNER" }));
         expect(rows[0].generation_id).toBeNull();
+    });
+
+    it("reports a cell it could not save as missing, with the database error as the cause", async () => {
+        const refused = { message: "write refused" };
+        let status: unknown;
+        const b: Record<string, unknown> = {
+            update: (payload: { status: string }) => ((status = payload.status), b),
+            eq: () => b,
+            in: () => b,
+            select: () => b,
+            then: (onF: (v: unknown) => unknown) =>
+                Promise.resolve(
+                    status === "done" ? { data: null, error: refused } : { data: [], error: null },
+                ).then(onF),
+        };
+        const sink = sinkSpy();
+        queryTabularAllColumns.mockImplementation(async (_m, _f, _t, cols, onResult) => {
+            for (const c of cols) await onResult(c.index, RESULT(c.index));
+        });
+
+        const result = await extractRowColumns({
+            db: { from: () => b } as never,
+            reviewId: "rev-1",
+            row: ROW,
+            columns: [COLUMNS[0]],
+            existingByColumn: new Map([[0, { id: "c0", status: "pending", content: null }]]),
+            model: "m",
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
+            sink,
+            generationId: "gen-1",
+        });
+
+        expect(result.missing).toEqual([0]);
+        expect(result.error).toMatchObject({ kind: "tabular.generation_failed", cause: refused });
+        expect(sink.done).not.toHaveBeenCalled();
     });
 
     it("still reports unreturned columns when the stream is aborted mid-run", async () => {
@@ -426,7 +452,7 @@ describe("extractRowColumns generation isolation", () => {
             columns: COLUMNS,
             existingByColumn: new Map(),
             model: "m",
-            apiKeys: {},
+            apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" },
             sink,
             generationId: "gen-1",
             abortSignal: controller.signal,

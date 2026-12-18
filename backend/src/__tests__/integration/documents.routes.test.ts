@@ -169,6 +169,7 @@ vi.mock("../../middleware/auth", () => ({
 vi.mock("../../lib/access", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../../lib/access")>()),
     ensureDocAccess: (...args: unknown[]) => ensureDocAccess(...args),
+    createDocumentAccessChecker: (...args: unknown[]) => (doc: unknown) => ensureDocAccess(doc, ...args),
 }));
 
 vi.mock("../../lib/dbq/enqueue", () => ({
@@ -198,7 +199,7 @@ describe("GET /single-documents/:documentId", () => {
     beforeEach(() => {
         errors = {};
         rows = {
-            documents: [{ id: DOC, user_id: "u2", project_id: "p1", org_id: "o1", workflow_id: null }],
+            documents: [{ id: DOC, user_id: "u2", project_id: "p1", org_id: "o1", skill_id: null }],
             document_versions: [],
         };
         ensureDocAccess.mockResolvedValue(access("viewer", false));
@@ -233,6 +234,31 @@ describe("GET /single-documents/:documentId", () => {
     });
 });
 
+describe("POST /single-documents/status", () => {
+    beforeEach(() => {
+        errors = {};
+        rows = { documents: [{ id: DOC, user_id: "u2", status: "processing", project_id: "p1", org_id: "o1", archived_at: null }], document_versions: [] };
+        ensureDocAccess.mockResolvedValue(access("viewer", false));
+    });
+    it("returns batch metadata with the same viewer flags as detail", async () => {
+        const res = await request(app).post("/single-documents/status").set(...AUTH).send({ document_ids: [DOC] });
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual([expect.objectContaining({ id: DOC, status: "processing", can_edit: false, can_delete: false })]);
+    });
+    it.each(["denied", "archived", "missing"])("omits %s documents without leaking metadata", async state => {
+        if (state === "denied") ensureDocAccess.mockResolvedValue({ ok: false });
+        if (state === "archived") rows.documents[0].archived_at = "2026-10-30T00:00:00Z";
+        if (state === "missing") rows.documents = [];
+        const res = await request(app).post("/single-documents/status").set(...AUTH).send({ document_ids: [DOC] });
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual([]);
+    });
+    it("rejects malformed IDs at the batch boundary", async () => {
+        const res = await request(app).post("/single-documents/status").set(...AUTH).send({ document_ids: ["invalid"] });
+        expect(res.status).toBe(400);
+    });
+});
+
 describe("DELETE /single-documents/:documentId", () => {
     beforeEach(() => {
         deletes.length = 0;
@@ -245,7 +271,7 @@ describe("DELETE /single-documents/:documentId", () => {
                     user_id: "u2",
                     project_id: "p1",
                     org_id: "o1",
-                    workflow_id: null,
+                    skill_id: null,
                 },
             ],
             document_versions: [],
@@ -262,7 +288,7 @@ describe("DELETE /single-documents/:documentId", () => {
                 user_id: null,
                 project_id: "p1",
                 org_id: "o1",
-                workflow_id: null,
+                skill_id: null,
             },
         ];
 
@@ -320,7 +346,7 @@ describe("DELETE /single-documents/:documentId", () => {
                 user_id: null,
                 project_id: "p1",
                 org_id: "o1",
-                workflow_id: null,
+                skill_id: null,
             },
         ];
         ensureDocAccess.mockResolvedValue(access("owner", false));
@@ -351,14 +377,14 @@ describe("DELETE /single-documents/:documentId", () => {
         expect(rows.documents).toHaveLength(1);
     });
 
-    it("lets a workflow asset be removed by anyone who may edit the workflow", async () => {
+    it("lets a skill asset be removed by anyone who may edit the skill", async () => {
         rows.documents = [
             {
                 id: DOC,
                 user_id: "u2",
                 project_id: null,
                 org_id: "o1",
-                workflow_id: "w1",
+                skill_id: "w1",
             },
         ];
         ensureDocAccess.mockResolvedValue(access("editor", false));
@@ -400,7 +426,7 @@ describe("DELETE /single-documents/:documentId/versions/:versionId", () => {
                     user_id: "u2",
                     project_id: "p1",
                     org_id: "o1",
-                    workflow_id: null,
+                    skill_id: null,
                     current_version_id: V2,
                 },
             ],
@@ -496,7 +522,7 @@ describe("POST /single-documents/:documentId/versions/from-document", () => {
                     user_id: "u2",
                     project_id: "p1",
                     org_id: "o1",
-                    workflow_id: null,
+                    skill_id: null,
                 },
             ],
             document_versions: [],

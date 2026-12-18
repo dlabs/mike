@@ -14,9 +14,8 @@ import type {
 } from "../../../../lib/llm";
 import { REASONING_LEVELS, type ReasoningLevel } from "../../../../lib/llm/types";
 import { DELEGATION_MODEL_TIERS, subagentModelFor } from "../../../../lib/modelSelection";
-import { CITATIONS_OPEN_TAG } from "../citations";
 import { spotlight, withDocumentList } from "../contextBuilders";
-import { resolveDocLabel, type DocIndex, type DocStore } from "../types";
+import { createDocLabelResolver, type DocIndex, type DocStore } from "../types";
 import {
     actionLabel,
     keepNewest,
@@ -100,7 +99,8 @@ export function delegateTool(chatModel: string, models: string[]): OpenAIToolSch
                 properties: {
                     title: {
                         type: "string",
-                        description: "A few words naming the task, shown to the user.",
+                        description:
+                            "A few words naming the task, shown to the user. If omitted, a continuation keeps its title and a new task uses Subagent.",
                     },
                     task: {
                         type: "string",
@@ -219,7 +219,11 @@ type SubagentSpawn = {
     signal: AbortSignal;
     onToolStart: (name: string) => void;
     onUsage: (usage: TokenUsage, finishReason: string) => void;
-    onToolBatch: (calls: NormalizedToolCall[], results: NormalizedToolResult[]) => void;
+    onToolBatch: (
+        calls: NormalizedToolCall[],
+        results: NormalizedToolResult[],
+        externalSourceHandles: ReadonlyMap<string, string>,
+    ) => void;
     askParent: (question: unknown) => void;
 };
 
@@ -271,11 +275,6 @@ function minLevel<T>(order: readonly T[], a: T, b: T): T {
     return order.indexOf(b) < order.indexOf(a) ? b : a;
 }
 
-function proseOf(fullText: string): string {
-    const end = fullText.indexOf(CITATIONS_OPEN_TAG);
-    return (end >= 0 ? fullText.slice(0, end) : fullText).trim();
-}
-
 function briefOf(prose: string): string {
     return prose.length > MAX_BRIEF_CHARS
         ? `${prose.slice(0, MAX_BRIEF_CHARS)}\n[The rest of the brief was cut.]`
@@ -283,35 +282,52 @@ function briefOf(prose: string): string {
 }
 
 type VerifiedCitation = {
+    type?: unknown;
+    row_index?: unknown;
+    col_index?: unknown;
+    quote?: unknown;
     kind?: unknown;
     ref?: unknown;
     doc_id?: unknown;
     cluster_id?: unknown;
     verified?: unknown;
-    quotes?: { verification?: unknown }[];
+    opinion_id?: unknown;
+    page?: unknown;
+    sheet?: unknown;
+    cell?: unknown;
 };
 
 function sourceLines(citations: unknown[]): string[] {
     return (citations as VerifiedCitation[]).flatMap((citation) => {
         if (citation?.verified !== true) return [];
-        const quotes = (citation.quotes ?? []).map(
-            ({ verification: _verification, ...quote }) => quote,
-        );
-        const source =
-            citation.kind === "case"
-                ? { cluster_id: citation.cluster_id }
-                : { doc_id: citation.doc_id };
-        return [JSON.stringify({ ref: citation.ref, ...source, quotes })];
+        const brief_ref = citation.ref;
+        if (citation.type === "tabular_citation") {
+            const { col_index, row_index, quote } = citation;
+            return [JSON.stringify({ brief_ref, col_index, row_index, quote })];
+        }
+        const { quote, page, sheet, cell } = citation;
+        if (citation.kind === "case") {
+            const { cluster_id, opinion_id } = citation;
+            return [JSON.stringify({
+                brief_ref, cluster_id,
+                ...(typeof opinion_id === "number" ? { opinion_id } : {}), quote,
+            })];
+        }
+        return [JSON.stringify({
+            brief_ref, doc_id: citation.doc_id,
+            ...(page == null ? {} : { page: String(page) }), sheet, cell, quote,
+        })];
     });
 }
 
 /** runLLMStream's errors carry the turn so far. */
 function partialRun(error: unknown): SubagentResult {
-    const { fullText, events } = (error ?? {}) as Partial<SubagentResult>;
+    const { fullText, events, citations } = (error ?? {}) as Partial<SubagentResult>;
     return {
         fullText: typeof fullText === "string" ? fullText : "",
         events: Array.isArray(events) ? events : [],
-        citations: [],
+        // Recorded with cite_sources before the run ended.
+        citations: Array.isArray(citations) ? citations : [],
     };
 }
 
@@ -349,7 +365,7 @@ function childMessages(
 }
 
 const CITE_INSTRUCTION =
-    "To rely on a finding, cite its source in your own <CITATIONS> block, copying doc_id or cluster_id, page and quote exactly from the Sources lines; the brief's [N] markers are their ref. Keep web pages as markdown links.";
+    "To rely on a finding, record its source with cite_sources, copying the source fields and quote from its Sources line; brief_ref identifies [N] only within this brief. Assign each new source an unused ref in your own answer, including across parallel briefs. Never reuse a brief_ref as a parent ref solely because the numbers match. Keep web pages as markdown links.";
 
 const CANNOT_CONTINUE = "That delegation cannot be continued. Start a new delegation.";
 
@@ -381,8 +397,7 @@ async function resolveDelegation(
           (await ctx.runStore.load(continuedFrom)))
         : null;
     if (continuedFrom && !earlier) return { error: CANNOT_CONTINUE };
-    const title = textInput(call.input.title) || earlier?.title;
-    if (!title) return { error: "A delegate call needs a title." };
+    const title = textInput(call.input.title) || earlier?.title || "Subagent";
     const documents = earlier
         ? earlier.documents && labelsOf(earlier.documents, ctx.docIndex)
         : requestedDocuments(call.input.documents, ctx);
@@ -415,7 +430,8 @@ function labelsOf(documentIds: string[], docIndex: DocIndex): string[] {
 function requestedDocuments(value: unknown, ctx: DelegateContext): string[] | string | undefined {
     if (!Array.isArray(value)) return undefined;
     const requested = value.map(String);
-    const labels = requested.map((id) => resolveDocLabel(id, ctx.docStore, ctx.docIndex));
+    const labelFor = createDocLabelResolver(ctx.docStore, ctx.docIndex);
+    const labels = requested.map(labelFor);
     const unknown = requested.filter((_, i) => !labels[i]);
     if (unknown.length) {
         return `Unknown documents: ${unknown.join(", ")}. Use doc_ids from your document list.`;
@@ -663,9 +679,11 @@ export async function runDelegateCall(
                     stopper.stop("budget");
                 }
             },
-            onToolBatch: (calls, results) => {
+            onToolBatch: (calls, results, externalSourceHandles) => {
                 calls.forEach((c, i) =>
-                    records.push(toolRecord(c, results[i].content, docStore, docIndex)),
+                    records.push(
+                        toolRecord(c, results[i].content, docStore, docIndex, externalSourceHandles.get(c.id)),
+                    ),
                 );
             },
             askParent: (asked) => {
@@ -683,7 +701,7 @@ export async function runDelegateCall(
         stopper.dispose();
     }
 
-    const brief = briefOf(proseOf(outcome.fullText));
+    const brief = briefOf(outcome.fullText.trim());
     // The answer puts these to the user and holds the one stored copy.
     const approvals = subagentApprovals(outcome.events, title);
     const event = delegationEvent(identity, {

@@ -14,11 +14,11 @@ import {
     listProjects,
     getLibrary,
     getLibraryFolderChildren,
-    listWorkflows,
+    listSkills,
     listQuickActions,
     streamWordChat,
 } from "../../../word-addin/src/taskpane/api/client";
-import { describeError } from "@/shared/lib/userError";
+import { describeError } from "@mike/client";
 
 const fetchMock = vi.fn<typeof fetch>();
 const payload = {
@@ -40,13 +40,11 @@ beforeEach(() => {
 });
 
 describe("Word API transport cancellation", () => {
-    it("preserves AbortError without wrapping or reporting it", async () => {
+    it("reports an unexpected abort and preserves its cause", async () => {
         const error = new DOMException("The operation was aborted", "AbortError");
         fetchMock.mockRejectedValueOnce(error);
-
-        await expect(streamWordChat(payload)).rejects.toBe(error);
-
-        expect(reportNetworkFailure).not.toHaveBeenCalled();
+        await expect(streamWordChat(payload)).rejects.toMatchObject({ cause: error });
+        expect(reportNetworkFailure).toHaveBeenCalledWith(error, expect.objectContaining({ operation: "word_chat.turn" }));
     });
 
     it.each([new Error("User stopped the response"), "navigation", null])(
@@ -122,13 +120,13 @@ describe("Word API error bodies", () => {
 
 
 describe("Word picker workspace", () => {
-    it("requests Personal projects, library roots, folders, workflows and quick actions", async () => {
+    it("requests Personal projects, library roots, folders, skills and quick actions", async () => {
         fetchMock.mockImplementation(async () => new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }));
         await listProjects();
         await getLibrary("files");
         await getLibrary("templates");
         await getLibraryFolderChildren("files", "folder");
-        await listWorkflows("assistant");
+        await listSkills("assistant");
         await listQuickActions();
         expect(fetchMock).toHaveBeenCalledTimes(6);
         for (const [input] of fetchMock.mock.calls) {

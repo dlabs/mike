@@ -13,11 +13,13 @@ import { getTabularReviewHistoryStatuses } from "./mikeApi";
 // the reporter's own suite covers what it does with it.
 const reportApiFailure = vi.hoisted(() => vi.fn());
 const reportNetworkFailure = vi.hoisted(() => vi.fn());
+const reportGatewayLimit = vi.hoisted(() => vi.fn());
 const markErrorHandled = vi.hoisted(() => vi.fn());
 vi.mock("@/app/lib/errorReporting", () => ({
     trackPendingRequest: () => () => {},
     markErrorHandled,
     reportApiFailure,
+    reportGatewayLimit,
     reportNetworkFailure,
 }));
 
@@ -30,7 +32,7 @@ import {
     clearTabularCells,
     completeUserOnboarding,
     copyDocumentVersionFromDocument,
-    copyDocumentsToWorkflowAssets,
+    copyDocumentsToSkillAssets,
     createChat,
     createQuickAction,
     createLibraryFolder,
@@ -38,7 +40,7 @@ import {
     createProject,
     createProjectFolder,
     createTabularReview,
-    createWorkflow,
+    createSkill,
     deleteAccount,
     deleteAllChats,
     deleteAllMemories,
@@ -55,9 +57,9 @@ import {
     deleteProjectFolder,
     deleteTabularChat,
     deleteTabularReview,
-    deleteWorkflow,
-    deleteWorkflowAsset,
-    deleteWorkflowShare,
+    deleteSkill,
+    deleteSkillAsset,
+    deleteSkillShare,
     cancelGoogleDriveOAuth,
     disconnectGoogleDrive,
     downloadDocumentsZip,
@@ -68,8 +70,10 @@ import {
     getChatPeople,
     getAuditHistory,
     getAuditActors,
+    getApiKeyUsage,
     getPanelDocument,
     getDocument,
+    getDocumentStatuses,
     getDocumentFile,
     getDocumentFileUrl,
     getDocumentUrl,
@@ -104,10 +108,10 @@ import {
     getWebSearchSettings,
     getUserMemory,
     getUserProfile,
-    getWorkflow,
-    getWorkflowPeople,
-    getWorkflowAddon,
-    getWorkflowFilterOptions,
+    getSkill,
+    getSkillPeople,
+    getSkillAddon,
+    getSkillFilterOptions,
     isMfaRequiredError,
     acceptOrgInvitation,
     cancelOrgInvitation,
@@ -119,6 +123,8 @@ import {
     saveOrgLogo,
     deleteOrgLogo,
     getOrgApiKeys,
+    getOrgPreferences,
+    updateOrgPreferences,
     saveOrgApiKey,
     saveOrgRouterModels,
     setOrgApiKeyEnabled,
@@ -149,24 +155,24 @@ import {
     listProjectSummaries,
     listProjects,
     listProjectsPage,
-    listSystemWorkflows,
+    listSystemSkills,
     listTabularReviewIds,
     listTabularReviews,
     listProjectReviewCreators,
-    listWorkflowIds,
-    listWorkflowAddons,
-    listWorkflowAssets,
-    listWorkflowShares,
-    listWorkflows,
-    listWorkflowsPage,
+    listSkillIds,
+    listSkillAddons,
+    listSkillAssets,
+    listSkillShares,
+    listSkills,
+    listSkillsPage,
     lookupUserByEmail,
     mapTRMessages,
-    workflowAddonAssetDisplayUrl,
+    skillAddonAssetDisplayUrl,
     moveDocumentToFolder,
     moveLibraryDocument,
     moveLibraryFolder,
     moveSubfolderToFolder,
-    openSourceWorkflow,
+    openSourceSkill,
     refreshMcpConnectorTools,
     regenerateTabularCell,
     renameChat,
@@ -187,7 +193,7 @@ import {
     setMcpToolEnabled,
     setProjectMemoryEnabled,
     setUserMemoryEnabled,
-    shareWorkflow,
+    shareSkill,
     startGoogleDriveOAuth,
     startMcpConnectorOAuth,
     startUserExport,
@@ -215,13 +221,13 @@ import {
     updateTabularReview,
     updateUserMfaOnLogin,
     updateUserProfile,
-    updateWorkflow,
+    updateSkill,
     updateQuickAction,
     updateCustomInstructions,
     updateResponseStyle,
     updateWebSearchSettings,
     updateUserMemory,
-    importWorkflowAddon,
+    importSkillAddon,
     listQuickActions,
 } from "./mikeApi";
 
@@ -281,6 +287,68 @@ afterEach(() => {
 
 // Chat requests carry the browser's IANA time zone for the assistant.
 const BROWSER_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+describe("document status polling across backend versions", () => {
+    it.each([404, 405])("uses individual document reads when the batch endpoint returns %s", async (status) => {
+        fetchMock.mockImplementation(async (url: string) => {
+            if (url.endsWith("/status")) return jsonResponse({}, { status });
+            if (url.endsWith("/missing")) return jsonResponse({}, { status: 404 });
+            return jsonResponse({ id: url.split("/").at(-1), status: "ready" });
+        });
+        const controller = new AbortController();
+        await expect(getDocumentStatuses(["d1", "missing", "d2"], controller.signal)).resolves.toEqual([
+            { id: "d1", status: "ready" }, { id: "d2", status: "ready" },
+        ]);
+        expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+            "/api/single-documents/status", "/api/single-documents/d1", "/api/single-documents/missing", "/api/single-documents/d2",
+        ]);
+        expect(fetchMock.mock.calls.every(([, init]) => init.signal === controller.signal)).toBe(true);
+    });
+
+    it.each([401, 403, 500])("does not turn a batch %s into individual reads", async (status) => {
+        fetchMock.mockResolvedValue(jsonResponse({}, { status }));
+        await expect(getDocumentStatuses(["d1"])).rejects.toMatchObject({ status });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not start fallback reads after cancellation", async () => {
+        const controller = new AbortController();
+        fetchMock.mockImplementation(async () => {
+            controller.abort();
+            return jsonResponse({}, { status: 404 });
+        });
+        await expect(getDocumentStatuses(["d1"], controller.signal)).rejects.toBeDefined();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("bounds legacy reads and propagates individual failures", async () => {
+        let active = 0;
+        let peak = 0;
+        fetchMock.mockImplementation(async (url: string) => {
+            if (url.endsWith("/status")) return jsonResponse({}, { status: 404 });
+            peak = Math.max(peak, ++active);
+            await new Promise(resolve => setTimeout(resolve, 1));
+            active--;
+            return jsonResponse({ id: url.split("/").at(-1), status: "ready" });
+        });
+        const ids = Array.from({ length: 8 }, (_, i) => `d${i}`);
+        await expect(getDocumentStatuses(ids)).resolves.toHaveLength(8);
+        expect(peak).toBe(2);
+        fetchMock.mockImplementation(async (url: string) => jsonResponse({}, { status: url.endsWith("/status") ? 404 : 500 }));
+        await expect(getDocumentStatuses(["d1"])).rejects.toMatchObject({ status: 500 });
+    });
+
+    it("stops queued legacy reads when the view unmounts", async () => {
+        const controller = new AbortController();
+        fetchMock.mockImplementation(async (url: string) => {
+            if (url.endsWith("/status")) return jsonResponse({}, { status: 404 });
+            controller.abort();
+            return jsonResponse({ id: "d1", status: "ready" });
+        });
+        await expect(getDocumentStatuses(["d1", "d2", "d3"], controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+});
 
 describe("MikeApiError / isMfaRequiredError", () => {
     it("carries status and code, defaulting code to null", () => {
@@ -358,15 +426,15 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
 
         await listProjects({ includeDocuments: true });
 
-        expect(lastFetchCall().url).toBe("/api/projects?include=documents");
+        expect(lastFetchCall().url).toBe("/api/projects?include=documents&limit=100&offset=0");
     });
 
-    it("requests actual project participation for the IDE without enabling pagination", async () => {
+    it("paginates document-rich participation requests while preserving metadata-only listing", async () => {
         fetchMock.mockImplementation(async () => jsonResponse([]));
         await listProjects({ participatingOnly: true });
         expect(lastFetchCall().url).toBe("/api/projects?participating=true");
         await listProjects({ includeDocuments: true, participatingOnly: true });
-        expect(lastFetchCall().url).toBe("/api/projects?include=documents&participating=true");
+        expect(lastFetchCall().url).toBe("/api/projects?include=documents&participating=true&limit=100&offset=0");
     });
 
     it("fetches every project-choice page within the requested workspace", async () => {
@@ -380,6 +448,14 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
             "/api/projects?workspace=org-1&limit=100&offset=0",
             "/api/projects?workspace=org-1&limit=100&offset=100",
         ]);
+    });
+
+    it("loads all pages when documents are requested, including participating projects", async () => {
+        const first = Array.from({length:100}, (_, i) => ({id:`p${i}`, documents:[]}));
+        fetchMock.mockResolvedValueOnce(jsonResponse(first)).mockResolvedValueOnce(jsonResponse([{id:"last",documents:[]}])) ;
+        const projects = await listProjects({includeDocuments:true,participatingOnly:true});
+        expect(projects).toHaveLength(101);
+        expect(lastFetchCall().url).toBe("/api/projects?include=documents&participating=true&limit=100&offset=100");
     });
 
     // Regression guard: legacy tabular-review project pickers call
@@ -481,6 +557,42 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
         });
     });
 
+    it("reports a 413 that is not the backend's own as a limit in front of the API", async () => {
+        // A host or proxy size cap answers before the backend: no JSON, no code.
+        reportGatewayLimit.mockClear();
+        fetchMock.mockResolvedValue(
+            new Response("Request Entity Too Large", {
+                status: 413,
+                headers: { "x-request-id": "req-413" },
+            }),
+        );
+        await expect(getUserProfile()).rejects.toMatchObject({ status: 413 });
+        expect(reportGatewayLimit).toHaveBeenCalledExactlyOnceWith("payload-too-large", {
+            path: "/user/profile",
+            method: "GET",
+            status: 413,
+            requestId: "req-413",
+        });
+
+        // The same cap answering with JSON but none of our codes.
+        reportGatewayLimit.mockClear();
+        fetchMock.mockResolvedValue(jsonResponse({ error: "too large" }, { status: 413 }));
+        await expect(getUserProfile()).rejects.toMatchObject({ status: 413 });
+        expect(reportGatewayLimit).toHaveBeenCalledTimes(1);
+
+        // The backend's own limit is an intended answer and is not reported.
+        reportGatewayLimit.mockClear();
+        fetchMock.mockResolvedValue(
+            jsonResponse(
+                { code: "request_too_large", detail: "The request is too large." },
+                { status: 413 },
+            ),
+        );
+        await expect(getUserProfile()).rejects.toMatchObject({ status: 413, code: "request_too_large" });
+        expect(reportGatewayLimit).not.toHaveBeenCalled();
+        expect(reportApiFailure).not.toHaveBeenCalledWith(expect.objectContaining({ status: 413 }));
+    });
+
     it("discards raw JSON details from 5xx responses and keeps the request ID", async () => {
         fetchMock.mockResolvedValue(
             jsonResponse(
@@ -522,7 +634,6 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
         ["schema_out_of_date", SCHEMA_OUT_OF_DATE_MESSAGE, "The server's database needs an update before this can load. Please contact your administrator."],
         ["upstream_unavailable", UPSTREAM_UNAVAILABLE_MESSAGE, "The server is temporarily unreachable. Please try again shortly."],
     ])("shows the %s message and leaves the report to the server side", async (code, message, sentence) => {
-        markErrorHandled.mockClear();
         fetchMock.mockResolvedValue(
             jsonResponse(
                 {
@@ -537,8 +648,12 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
         const error = await getUserProfile().catch((caught: unknown) => caught);
         expect(error).toMatchObject({ status: 503, code, requestId: "req-503-1", message });
         expect(userFacingApiError(error, "Fallback")).toBe(sentence);
-        expect(reportApiFailure).not.toHaveBeenCalled();
-        expect(markErrorHandled).toHaveBeenCalledExactlyOnceWith(error);
+        // reportApiFailure owns the "already reported upstream" rule (one
+        // rule for web and add-in; errorReporting.test.ts): it only marks
+        // these codes.
+        expect(reportApiFailure).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ status: 503, code, error }),
+        );
     });
 
     it("reports a 5xx without a code and never reports a 4xx", async () => {
@@ -726,10 +841,91 @@ describe("audit history", () => {
         expect(lastFetchCall().url).toBe("/api/audit?org_id=org-1&actor_user_id=actor-1");
     });
 
+    it("asks for API key usage by organization and range, and reads the answer into the page's shape", async () => {
+        const totals = {
+            key: "total",
+            label: "Total",
+            requests: 3,
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 5,
+            cache_write_tokens: 1,
+            cost_micros: 400,
+            cost_partial: false,
+        };
+        const wire = {
+            org_id: "org-1",
+            own_only: true,
+            from: "2026-12-01T00:00:00.000Z",
+            to: "2026-12-08T00:00:00.000Z",
+            totals,
+            by_day: [],
+            by_model: [],
+            by_provider: [],
+            by_key_source: [],
+            by_feature: [],
+            by_member: [],
+        };
+        const controller = new AbortController();
+        fetchMock.mockResolvedValueOnce(jsonResponse(wire));
+        const usage = await getApiKeyUsage(
+            {
+                orgId: "org-1",
+                from: "2026-12-01T00:00:00.000Z",
+                to: "2026-12-08T00:00:00.000Z",
+            },
+            controller.signal,
+        );
+        const { url, init } = lastFetchCall();
+        expect(url).toBe(
+            "/api/usage?org_id=org-1&from=2026-12-01T00%3A00%3A00.000Z&to=2026-12-08T00%3A00%3A00.000Z",
+        );
+        expect(init.signal).toBe(controller.signal);
+        expect(usage).toMatchObject({
+            orgId: "org-1",
+            ownOnly: true,
+            totals: {
+                requests: 3,
+                inputTokens: 100,
+                outputTokens: 20,
+                cacheReadTokens: 5,
+                cacheWriteTokens: 1,
+                costMicros: 400,
+            },
+        });
+    });
+
+    it("asks for Personal API key usage in the current period with no query", async () => {
+        fetchMock.mockResolvedValueOnce(
+            jsonResponse({
+                org_id: null,
+                own_only: false,
+                from: "2026-12-01T00:00:00.000Z",
+                to: "2027-01-01T00:00:00.000Z",
+                totals: { key: "total", label: "Total", requests: 0 },
+                by_day: [],
+                by_model: [],
+                by_provider: [],
+                by_key_source: [],
+                by_feature: [],
+                by_member: [],
+            }),
+        );
+        const usage = await getApiKeyUsage({ orgId: null });
+        expect(lastFetchCall().url).toBe("/api/usage");
+        expect(usage.orgId).toBeNull();
+        expect(usage.totals.requests).toBe(0);
+    });
+
     it("encodes the organization username filter", async () => {
         fetchMock.mockResolvedValueOnce(jsonResponse({ events: [], total: 0, page: 1, pageSize: 50 }));
         await getAuditHistory({ orgId: "org-1", username: "Alex & Pat" });
         expect(lastFetchCall().url).toBe("/api/audit?org_id=org-1&username=Alex+%26+Pat");
+    });
+    it("narrows personal activity to one workspace", async () => {
+        fetchMock.mockResolvedValueOnce(jsonResponse({ events: [], total: 0, page: 1, pageSize: 50 }));
+        await getAuditHistory({ workspace: "personal" });
+        expect(lastFetchCall().url).toBe("/api/audit?workspace=personal");
     });
     it("includes the organization scope in audit requests", async () => {
         fetchMock.mockResolvedValueOnce(jsonResponse({ events: [], total: 0, page: 1, pageSize: 50 }));
@@ -818,7 +1014,7 @@ describe("getChat message mapping", () => {
         created_at: "2026-01-01",
     };
 
-    it("maps user messages, keeping files and workflow", async () => {
+    it("maps user messages, keeping files and skill", async () => {
         fetchMock.mockResolvedValue(
             jsonResponse({
                 chat,
@@ -836,7 +1032,7 @@ describe("getChat message mapping", () => {
                                 version_number: 2,
                             },
                         ],
-                        workflow: { id: "w1", title: "NDA review" },
+                        skill: { id: "w1", title: "NDA review" },
                         created_at: "2026-01-01",
                     },
                     {
@@ -864,7 +1060,7 @@ describe("getChat message mapping", () => {
                     version_number: 2,
                 },
             ],
-            workflow: { id: "w1", title: "NDA review" },
+            skill: { id: "w1", title: "NDA review" },
         });
         // Non-string user content degrades to an empty string.
         expect(messages[1].content).toBe("");
@@ -1033,13 +1229,13 @@ describe("mapTRMessages", () => {
 // ---------------------------------------------------------------------------
 
 describe("API transport cancellation", () => {
-    it("preserves AbortError without reporting a network failure", async () => {
+    it("reports an unexpected AbortError when no caller cancelled", async () => {
         const error = new DOMException("The operation was aborted", "AbortError");
         fetchMock.mockRejectedValueOnce(error);
 
         await expect(streamChat({ messages: [] })).rejects.toBe(error);
 
-        expect(reportNetworkFailure).not.toHaveBeenCalled();
+        expect(reportNetworkFailure).toHaveBeenCalledWith(error, expect.objectContaining({ operation: "chat.turn" }));
     });
 
     it.each([new Error("User stopped the response"), "navigation", null])(
@@ -1664,32 +1860,32 @@ describe("getProjectFilterOptions", () => {
     });
 });
 
-describe("listWorkflows", () => {
+describe("listSkills", () => {
     it("sends only the type param, never a pagination knob", async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listWorkflows("assistant");
+        await listSkills("assistant");
 
-        expect(lastFetchCall().url).toBe("/api/workflows?type=assistant");
+        expect(lastFetchCall().url).toBe("/api/skills?type=assistant");
     });
 
     it("requests the unfiltered collection when type is omitted", async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listWorkflows();
+        await listSkills();
 
-        expect(lastFetchCall().url).toBe("/api/workflows");
+        expect(lastFetchCall().url).toBe("/api/skills");
     });
 });
 
-describe("listWorkflowsPage", () => {
+describe("listSkillsPage", () => {
     it("requests the bare collection when no filters are given", async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listWorkflowsPage();
+        await listSkillsPage();
 
         const { url, init } = lastFetchCall();
-        expect(url).toBe("/api/workflows");
+        expect(url).toBe("/api/skills");
         expect(init.signal).toBeUndefined();
     });
 
@@ -1697,7 +1893,7 @@ describe("listWorkflowsPage", () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
         const controller = new AbortController();
 
-        await listWorkflowsPage({
+        await listSkillsPage({
             limit: 30,
             offset: 60,
             search: "nda",
@@ -1713,7 +1909,7 @@ describe("listWorkflowsPage", () => {
 
         const { url, init } = lastFetchCall();
         expect(url).toBe(
-            "/api/workflows" +
+            "/api/skills" +
                 "?type=assistant&limit=30&offset=60&search=nda" +
                 "&sort_key=name&sort_direction=desc&scope=owned" +
                 "&practice=Litigation&language=English&jurisdiction=NSW",
@@ -1724,19 +1920,19 @@ describe("listWorkflowsPage", () => {
     it('omits the scope param for "all" — the backend default', async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listWorkflowsPage({ scope: "all", limit: 10 });
+        await listSkillsPage({ scope: "all", limit: 10 });
 
-        expect(lastFetchCall().url).toBe("/api/workflows?limit=10");
+        expect(lastFetchCall().url).toBe("/api/skills?limit=10");
     });
 });
 
-describe("listWorkflowIds", () => {
+describe("listSkillIds", () => {
     it("requests the bare id list when no filters are given", async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listWorkflowIds();
+        await listSkillIds();
 
-        expect(lastFetchCall().url).toBe("/api/workflows/ids");
+        expect(lastFetchCall().url).toBe("/api/skills/ids");
     });
 
     it("scopes ids by every active filter so select-all matches the visible list", async () => {
@@ -1744,7 +1940,7 @@ describe("listWorkflowIds", () => {
             jsonResponse([{ id: "w1", user_id: "u1" }]),
         );
 
-        const ids = await listWorkflowIds({
+        const ids = await listSkillIds({
             search: "nda",
             scope: "owned",
             type: "tabular",
@@ -1755,38 +1951,38 @@ describe("listWorkflowIds", () => {
 
         expect(ids).toEqual([{ id: "w1", user_id: "u1" }]);
         expect(lastFetchCall().url).toBe(
-            "/api/workflows/ids?type=tabular&search=nda" +
+            "/api/skills/ids?type=tabular&search=nda" +
                 "&scope=owned&practice=Litigation&language=English&jurisdiction=NSW",
         );
     });
 });
 
-describe("listSystemWorkflows", () => {
+describe("listSystemSkills", () => {
     it("requests the unfiltered system list when no type is given", async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listSystemWorkflows();
+        await listSystemSkills();
 
-        expect(lastFetchCall().url).toBe("/api/workflows/system");
+        expect(lastFetchCall().url).toBe("/api/skills/system");
     });
 
     it("appends the type filter when given", async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listSystemWorkflows("tabular");
+        await listSystemSkills("tabular");
 
-        expect(lastFetchCall().url).toBe("/api/workflows/system?type=tabular");
+        expect(lastFetchCall().url).toBe("/api/skills/system?type=tabular");
     });
 });
 
-describe("getWorkflowFilterOptions", () => {
-    it("scopes workflow facets by type and ownership", async () => {
+describe("getSkillFilterOptions", () => {
+    it("scopes skill facets by type and ownership", async () => {
         fetchMock.mockResolvedValue(
             jsonResponse({ practices: [], languages: [], jurisdictions: [] }),
         );
         const controller = new AbortController();
 
-        await getWorkflowFilterOptions({
+        await getSkillFilterOptions({
             type: "assistant",
             scope: "shared",
             signal: controller.signal,
@@ -1794,7 +1990,7 @@ describe("getWorkflowFilterOptions", () => {
 
         const { url, init } = lastFetchCall();
         expect(url).toBe(
-            "/api/workflows/filter-options?type=assistant&scope=shared",
+            "/api/skills/filter-options?type=assistant&scope=shared",
         );
         expect(init.signal).toBe(controller.signal);
     });
@@ -1804,10 +2000,10 @@ describe("getWorkflowFilterOptions", () => {
             jsonResponse({ practices: [], languages: [], jurisdictions: [] }),
         );
 
-        await getWorkflowFilterOptions();
+        await getSkillFilterOptions();
 
         const { url, init } = lastFetchCall();
-        expect(url).toBe("/api/workflows/filter-options");
+        expect(url).toBe("/api/skills/filter-options");
         expect(init.signal).toBeUndefined();
     });
 });
@@ -2055,6 +2251,7 @@ describe("tabular review CRUD", () => {
             format: "date",
             documentName: "lease.pdf",
             tags: ["real-estate"],
+            workspace: "org-1",
         });
 
         expect(result.source).toBe("preset");
@@ -2065,6 +2262,7 @@ describe("tabular review CRUD", () => {
             format: "date",
             documentName: "lease.pdf",
             tags: ["real-estate"],
+            workspace: "org-1",
         });
     });
 });
@@ -2351,18 +2549,18 @@ describe("query and payload defaults", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Workflows. The slash-command menu (PR #280) is fed by listWorkflows, and
+// Skills. The slash-command menu (PR #280) is fed by listSkills, and
 // hide/unhide controls which ones it offers — a wrong route here silently
 // empties the menu rather than erroring.
 // ---------------------------------------------------------------------------
 
-describe("workflow endpoints", () => {
-    it("listWorkflows filters by type via the query string", async () => {
+describe("skill endpoints", () => {
+    it("listSkills filters by type via the query string", async () => {
         fetchMock.mockResolvedValue(jsonResponse([]));
 
-        await listWorkflows("assistant");
+        await listSkills("assistant");
 
-        expect(lastFetchCall().url).toBe("/api/workflows?type=assistant");
+        expect(lastFetchCall().url).toBe("/api/skills?type=assistant");
     });
 
 });
@@ -2921,6 +3119,13 @@ describe("thin endpoint wrappers", () => {
             url: "/single-documents/d1",
         },
         {
+            name: "getDocumentStatuses",
+            call: () => getDocumentStatuses(["d1", "d2"]),
+            url: "/single-documents/status",
+            method: "POST",
+            body: { document_ids: ["d1", "d2"] },
+        },
+        {
             name: "deleteDocument",
             call: () => deleteDocument("d1"),
             url: "/single-documents/d1",
@@ -3060,20 +3265,20 @@ describe("thin endpoint wrappers", () => {
             url: "/tabular-review/r1/access/a%2Bb%40example.com",
             method: "DELETE",
         },
-        // Workflows
+        // Skills
         {
-            name: "getWorkflow",
-            call: () => getWorkflow("w1"),
-            url: "/workflows/w1",
+            name: "getSkill",
+            call: () => getSkill("w1"),
+            url: "/skills/w1",
         },
         {
-            name: "createWorkflow",
+            name: "createSkill",
             call: () =>
-                createWorkflow({
+                createSkill({
                     metadata: { title: "NDA review", type: "assistant" },
                     skill_md: "# Steps",
                 }),
-            url: "/workflows",
+            url: "/skills",
             method: "POST",
             body: {
                 metadata: { title: "NDA review", type: "assistant" },
@@ -3081,23 +3286,23 @@ describe("thin endpoint wrappers", () => {
             },
         },
         {
-            name: "updateWorkflow",
+            name: "updateSkill",
             call: () =>
-                updateWorkflow("w1", { metadata: { title: "Renamed" } }),
-            url: "/workflows/w1",
+                updateSkill("w1", { metadata: { title: "Renamed" } }),
+            url: "/skills/w1",
             method: "PATCH",
             body: { metadata: { title: "Renamed" } },
         },
         {
-            name: "deleteWorkflow",
-            call: () => deleteWorkflow("w1"),
-            url: "/workflows/w1",
+            name: "deleteSkill",
+            call: () => deleteSkill("w1"),
+            url: "/skills/w1",
             method: "DELETE",
         },
         {
-            name: "openSourceWorkflow",
+            name: "openSourceSkill",
             call: () =>
-                openSourceWorkflow("w1", {
+                openSourceSkill("w1", {
                     contributor_mode: "named",
                     contributor: {
                         name: "Amal",
@@ -3106,7 +3311,7 @@ describe("thin endpoint wrappers", () => {
                         linkedin: null,
                     },
                 }),
-            url: "/workflows/w1/open-source",
+            url: "/skills/w1/open-source",
             method: "POST",
             body: {
                 contributor_mode: "named",
@@ -3119,27 +3324,27 @@ describe("thin endpoint wrappers", () => {
             },
         },
         {
-            name: "shareWorkflow",
+            name: "shareSkill",
             call: () =>
-                shareWorkflow("w1", { emails: ["a@b.c"], role: "viewer" }),
-            url: "/workflows/w1/share",
+                shareSkill("w1", { emails: ["a@b.c"], role: "viewer" }),
+            url: "/skills/w1/share",
             method: "POST",
             body: { emails: ["a@b.c"], role: "viewer" },
         },
         {
-            name: "listWorkflowShares",
-            call: () => listWorkflowShares("w1"),
-            url: "/workflows/w1/shares",
+            name: "listSkillShares",
+            call: () => listSkillShares("w1"),
+            url: "/skills/w1/shares",
         },
         {
-            name: "getWorkflowPeople",
-            call: () => getWorkflowPeople("w1"),
-            url: "/workflows/w1/people",
+            name: "getSkillPeople",
+            call: () => getSkillPeople("w1"),
+            url: "/skills/w1/people",
         },
         {
-            name: "deleteWorkflowShare",
-            call: () => deleteWorkflowShare("w1", "s1"),
-            url: "/workflows/w1/shares/s1",
+            name: "deleteSkillShare",
+            call: () => deleteSkillShare("w1", "s1"),
+            url: "/skills/w1/shares/s1",
             method: "DELETE",
         },
         {
@@ -3151,7 +3356,7 @@ describe("thin endpoint wrappers", () => {
             name: "createQuickAction",
             call: () =>
                 createQuickAction({
-                    workflow_id: "w1",
+                    skill_id: "w1",
                     name: "Review agreement",
                     prompt: "Review this",
                     document_upload: true,
@@ -3162,7 +3367,7 @@ describe("thin endpoint wrappers", () => {
             url: "/quick-actions",
             method: "POST",
             body: {
-                workflow_id: "w1",
+                skill_id: "w1",
                 name: "Review agreement",
                 prompt: "Review this",
                 document_upload: true,
@@ -3175,7 +3380,7 @@ describe("thin endpoint wrappers", () => {
             name: "updateQuickAction",
             call: () =>
                 updateQuickAction("qa1", {
-                    workflow_id: "w2",
+                    skill_id: "w2",
                     name: "Proofread agreement",
                     prompt: "Proofread this",
                     document_upload: true,
@@ -3185,7 +3390,7 @@ describe("thin endpoint wrappers", () => {
             url: "/quick-actions/qa1",
             method: "PATCH",
             body: {
-                workflow_id: "w2",
+                skill_id: "w2",
                 name: "Proofread agreement",
                 prompt: "Proofread this",
                 document_upload: true,
@@ -3194,38 +3399,38 @@ describe("thin endpoint wrappers", () => {
             },
         },
         {
-            name: "listWorkflowAddons",
-            call: () => listWorkflowAddons(),
-            url: "/workflow-addons",
+            name: "listSkillAddons",
+            call: () => listSkillAddons(),
+            url: "/skill-addons",
         },
         {
-            name: "getWorkflowAddon",
-            call: () => getWorkflowAddon("addon-1"),
-            url: "/workflow-addons/addon-1",
+            name: "getSkillAddon",
+            call: () => getSkillAddon("addon-1"),
+            url: "/skill-addons/addon-1",
         },
         {
-            name: "importWorkflowAddon",
-            call: () => importWorkflowAddon("addon-1"),
-            url: "/workflow-addons/addon-1/import",
+            name: "importSkillAddon",
+            call: () => importSkillAddon("addon-1"),
+            url: "/skill-addons/addon-1/import",
             method: "POST",
         },
         {
-            name: "listWorkflowAssets",
-            call: () => listWorkflowAssets("w1"),
-            url: "/workflows/w1/assets",
+            name: "listSkillAssets",
+            call: () => listSkillAssets("w1"),
+            url: "/skills/w1/assets",
         },
         {
-            name: "copyDocumentsToWorkflowAssets",
+            name: "copyDocumentsToSkillAssets",
             call: () =>
-                copyDocumentsToWorkflowAssets("w1", ["document-1", "document-2"]),
-            url: "/workflows/w1/assets/from-documents",
+                copyDocumentsToSkillAssets("w1", ["document-1", "document-2"]),
+            url: "/skills/w1/assets/from-documents",
             method: "POST",
             body: { document_ids: ["document-1", "document-2"] },
         },
         {
-            name: "deleteWorkflowAsset",
-            call: () => deleteWorkflowAsset("w1", "asset-1"),
-            url: "/workflows/w1/assets/asset-1",
+            name: "deleteSkillAsset",
+            call: () => deleteSkillAsset("w1", "asset-1"),
+            url: "/skills/w1/assets/asset-1",
             method: "DELETE",
         },
         // Organizations (multi-tenant RBAC)
@@ -3351,6 +3556,15 @@ describe("thin endpoint wrappers", () => {
             name: "getOrgApiKeys", call: () => getOrgApiKeys("org-1"), url: "/orgs/org-1/api-keys",
         },
         {
+            name: "getOrgPreferences", call: () => getOrgPreferences("org-1"), url: "/orgs/org-1/preferences",
+        },
+        {
+            name: "updateOrgPreferences",
+            call: () => updateOrgPreferences("org-1", { tabular_model: "gpt-6-luna", web_search: { enabled: true } }),
+            url: "/orgs/org-1/preferences", method: "PATCH",
+            body: { tabular_model: "gpt-6-luna", web_search: { enabled: true } },
+        },
+        {
             name: "saveOrgApiKey (clear)", call: () => saveOrgApiKey("org-1", "openai", null),
             url: "/orgs/org-1/api-keys/openai", method: "PUT", body: { api_key: null },
         },
@@ -3446,9 +3660,9 @@ describe("thin endpoint wrappers", () => {
 // ---------------------------------------------------------------------------
 
 describe("unwrapping and blob wrappers", () => {
-    it("builds an encoded workflow add-on asset display URL", () => {
-        expect(workflowAddonAssetDisplayUrl("workflow/1", "asset 1")).toBe(
-            "/api/workflow-addons/workflow%2F1/assets/asset%201/display",
+    it("builds an encoded skill add-on asset display URL", () => {
+        expect(skillAddonAssetDisplayUrl("skill/1", "asset 1")).toBe(
+            "/api/skill-addons/skill%2F1/assets/asset%201/display",
         );
     });
 
@@ -3499,7 +3713,6 @@ describe("unwrapping and blob wrappers", () => {
             title: "Example v Example, 123 U.S. 456",
             type: "case",
             metadata: [],
-            quotes: [],
         };
         fetchMock.mockResolvedValue(jsonResponse(document));
 
@@ -3515,7 +3728,6 @@ describe("unwrapping and blob wrappers", () => {
             title: "Concurrent case",
             type: "case",
             metadata: [],
-            quotes: [],
         };
         let resolveResponse: ((response: Response) => void) | undefined;
         fetchMock.mockImplementation(
@@ -3542,7 +3754,6 @@ describe("unwrapping and blob wrappers", () => {
             title: "Workspace case",
             type: "case",
             metadata: [],
-            quotes: [],
         };
         fetchMock.mockImplementation(async () => jsonResponse(document));
 
@@ -3568,7 +3779,6 @@ describe("unwrapping and blob wrappers", () => {
                     title: "Recovered",
                     type: "case",
                     metadata: [],
-                    quotes: [],
                 }),
             );
 
@@ -3633,14 +3843,14 @@ describe("workspace parameter on list requests", () => {
             (workspace) => listTabularReviewIds(undefined, { workspace }),
             "/api/tabular-review/ids",
         ],
-        ["listWorkflows", (workspace) => listWorkflows("assistant", workspace), "/api/workflows"],
+        ["listSkills", (workspace) => listSkills("assistant", workspace), "/api/skills"],
         ["listQuickActions", (workspace) => listQuickActions("app", workspace), "/api/quick-actions"],
-        ["listWorkflowsPage", (workspace) => listWorkflowsPage({ workspace }), "/api/workflows"],
-        ["listWorkflowIds", (workspace) => listWorkflowIds({ workspace }), "/api/workflows/ids"],
+        ["listSkillsPage", (workspace) => listSkillsPage({ workspace }), "/api/skills"],
+        ["listSkillIds", (workspace) => listSkillIds({ workspace }), "/api/skills/ids"],
         [
-            "getWorkflowFilterOptions",
-            (workspace) => getWorkflowFilterOptions({ workspace }),
-            "/api/workflows/filter-options",
+            "getSkillFilterOptions",
+            (workspace) => getSkillFilterOptions({ workspace }),
+            "/api/skills/filter-options",
         ],
     ];
 
@@ -3750,5 +3960,27 @@ describe("organization private content", () => {
         expect(lastFetchCall()).toMatchObject({ url: "/api/orgs/org-1/private-content/document/doc-1/open", init: { method: "POST" } });
         await closeOrgPrivateContent("org-1", "document", "doc-1");
         expect(lastFetchCall()).toMatchObject({ url: "/api/orgs/org-1/private-content/document/doc-1", init: { method: "DELETE" } });
+    });
+});
+
+it("cache regression: merges a revision delta against the confirmed grid and accepts full fallback", async () => {
+    const first = { review: { id: "r" }, cells: [{ id: "keep" }, { id: "remove" }], cell_revision: "one" };
+    fetchMock.mockResolvedValueOnce(jsonResponse(first));
+    const previous = await getTabularReview("r");
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...first, cells: [{ id: "add" }], removed_cell_ids: ["remove"], cell_revision: "two" }));
+    const next = await getTabularReview("r", previous);
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toContain("cell_revision=one");
+    expect(next.cells).toEqual([{ id: "keep" }, { id: "add" }]);
+    expect(previous.cells).toEqual(first.cells);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...first, cells: [] }));
+    expect((await getTabularReview("r", next)).cells).toEqual([]);
+});
+
+describe("organization preferences", () => {
+    it("passes the caller's abort signal to the read", async () => {
+        fetchMock.mockResolvedValue(jsonResponse({ tabular_model: null }));
+        const controller = new AbortController();
+        await getOrgPreferences("org-1", controller.signal);
+        expect(lastFetchCall().init.signal).toBe(controller.signal);
     });
 });

@@ -51,13 +51,13 @@ describe("chat request validation", () => {
                     files: [
                         {
                             filename: " contract.pdf ",
-                            document_id: " document-1 ",
+                            document_id: " 4b1f6c2e-9a3d-4e57-8c21-0d5a7e9b3f14 ",
                             version_id: " version-3 ",
                             version_number: 3,
                         },
                         { filename: " local-draft.docx " },
                     ],
-                    workflow: { id: " workflow-1 ", title: " Review NDA " },
+                    skill: { id: " skill-1 ", title: " Review NDA " },
                     ignored: "not part of ChatMessage",
                 },
                 { role: "assistant", content: null },
@@ -71,13 +71,13 @@ describe("chat request validation", () => {
                     files: [
                         {
                             filename: "contract.pdf",
-                            document_id: "document-1",
+                            document_id: "4b1f6c2e-9a3d-4e57-8c21-0d5a7e9b3f14",
                             version_id: "version-3",
                             version_number: 3,
                         },
                         { filename: "local-draft.docx" },
                     ],
-                    workflow: { id: "workflow-1", title: "Review NDA" },
+                    skill: { id: "skill-1", title: "Review NDA" },
                 },
                 { role: "assistant", content: null },
             ],
@@ -109,7 +109,17 @@ describe("chat request validation", () => {
                     files: [{ filename: "contract.pdf", document_id: " " }],
                 },
             ],
-            "messages[0].files[0].document_id must be a non-empty string",
+            "messages[0].files[0].document_id must be a UUID",
+        ],
+        [
+            [
+                {
+                    role: "user",
+                    content: "hello",
+                    files: [{ filename: "contract.pdf", document_id: "doc-1" }],
+                },
+            ],
+            "messages[0].files[0].document_id must be a UUID",
         ],
         [
             [
@@ -132,8 +142,8 @@ describe("chat request validation", () => {
             "messages[0].files[0].version_number must be a positive integer",
         ],
         [
-            [{ role: "user", content: "hello", workflow: [] }],
-            "messages[0].workflow must be an object",
+            [{ role: "user", content: "hello", skill: [] }],
+            "messages[0].skill must be an object",
         ],
     ])("rejects an invalid message payload", (value, detail) => {
         expect(parseChatMessages(value)).toEqual({ ok: false, detail });

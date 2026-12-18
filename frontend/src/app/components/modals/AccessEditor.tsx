@@ -20,12 +20,10 @@ import {
     DropdownContent,
     DropdownItem,
     DropdownTrigger,
-} from "@/shared/ui/dropdown";
-import {
     LIQUID_GLASS_FLOAT_CLASS,
     LIQUID_GLASS_HOVER_CLASS,
     LIQUID_GLASS_MODAL_ROW_HOVER_CLASS,
-} from "@/shared/ui/LiquidGlassUI";
+} from "@mike/ui";
 
 export type AccessScope = "direct" | "project";
 
@@ -44,7 +42,7 @@ export type OrganizationAccessAssignment = AccessRow;
 const INPUT_GROUP_ROLE_TRIGGER_CLASS =
     "flex h-10 shrink-0 items-center gap-1.5 px-3 text-xs shadow-none transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40 data-[state=open]:opacity-80 [&[data-state=open]>svg]:rotate-180 disabled:cursor-not-allowed disabled:opacity-50";
 
-export function accessRoleLabel(role: AccessAssignmentRole): string {
+function accessRoleLabel(role: AccessAssignmentRole): string {
     return role === "deny" ? "Deny" : PROJECT_ROLE_LABELS[role];
 }
 
@@ -68,14 +66,17 @@ function accessRoleTextTone(role: AccessAssignmentRole): string {
             : "text-gray-600";
 }
 
+// A role's row in its menu, tinted with the role's colour while it is
+// highlighted or chosen. The tints are translucent, so they read on the light
+// menu and the dark one alike (a solid -100 fill stays light in dark mode).
 function accessRoleMenuTone(role: AccessAssignmentRole): string {
     return role === "owner"
-        ? "text-blue-700 hover:!bg-blue-100 focus:!bg-blue-100 data-[highlighted]:!bg-blue-100 data-[selected=true]:!bg-blue-100"
+        ? "text-blue-700 hover:!bg-blue-500/15 focus:!bg-blue-500/15 data-[highlighted]:!bg-blue-500/15 data-[selected=true]:!bg-blue-500/15"
         : role === "editor"
-          ? "text-violet-700 hover:!bg-violet-100 focus:!bg-violet-100 data-[highlighted]:!bg-violet-100 data-[selected=true]:!bg-violet-100"
+          ? "text-violet-700 hover:!bg-violet-500/15 focus:!bg-violet-500/15 data-[highlighted]:!bg-violet-500/15 data-[selected=true]:!bg-violet-500/15"
           : role === "deny"
-            ? "text-red-700 hover:!bg-red-100 focus:!bg-red-100 data-[highlighted]:!bg-red-100 data-[selected=true]:!bg-red-100"
-            : "text-gray-600 hover:!bg-gray-100 focus:!bg-gray-100 data-[highlighted]:!bg-gray-100 data-[selected=true]:!bg-gray-100";
+            ? "text-red-700 hover:!bg-red-500/15 focus:!bg-red-500/15 data-[highlighted]:!bg-red-500/15 data-[selected=true]:!bg-red-500/15"
+            : "text-gray-600 hover:!bg-gray-500/10 focus:!bg-gray-500/10 data-[highlighted]:!bg-gray-500/10 data-[selected=true]:!bg-gray-500/10";
 }
 
 function AccessRolePill({
@@ -366,7 +367,9 @@ function OrganizationAssignmentList({
     const WITH_ROLE = "grid-cols-[minmax(0,1fr)_5rem_1.5rem] sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_5rem_1.5rem]";
     const WITHOUT_ROLE = "grid-cols-[minmax(0,1fr)_1.5rem] sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_1.5rem]";
     return (
-        <div className="min-h-28 max-h-72 overflow-y-auto rounded-xl bg-white/20 p-1">
+        // No surface of its own: the rows sit on the dialog, as its other
+        // lists do.
+        <div className="min-h-28 max-h-72 overflow-y-auto p-1">
             {loading ? (
                 <div className="flex min-h-26 items-center justify-center gap-2 text-xs text-gray-400">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -445,7 +448,7 @@ function OrganizationAssignmentList({
 }
 
 /**
- * Who can open an organization's project or workflow.
+ * Who can open an organization's project or skill.
  *
  * Whether an item is public or private is set with its other details, not
  * here. This editor is what follows from that choice:
@@ -469,6 +472,7 @@ export function OrganizationAccessEditor({
     resourceNoun: resourceNounProp,
     loading = false,
     disabled = false,
+    canManage = true,
     error,
     currentUserId,
     currentUserEmail,
@@ -486,10 +490,15 @@ export function OrganizationAccessEditor({
     /** The creator, and everyone the item is shared with or denied from. */
     assignments: OrganizationAccessAssignment[];
     organizationName?: string | null;
+    /**
+     * Whether the caller may change who has access. Someone who may not
+     * still sees who has it, with the pickers shut and saying why.
+     */
+    canManage?: boolean;
     ownerLabel?: string;
     /**
      * What the item is called in the descriptions. Read off `ownerLabel`
-     * when not given, which only tells a workflow from a project.
+     * when not given, which only tells a skill from a project.
      */
     resourceNoun?: string;
     loading?: boolean;
@@ -506,7 +515,7 @@ export function OrganizationAccessEditor({
     /** Set on the item's details, and only read here. */
     visibility?: ContentVisibility;
     /**
-     * What every member holds on a public item. Projects and workflows give
+     * What every member holds on a public item. Projects and skills give
      * Editor, so only ownership is left to hand out; playbooks give Viewer,
      * so editing is handed out person by person as on a private item.
      */
@@ -590,21 +599,25 @@ export function OrganizationAccessEditor({
         }));
     const resourceNoun =
         resourceNounProp ??
-        (ownerLabel.toLowerCase().startsWith("workflow")
-            ? "workflow"
+        (ownerLabel.toLowerCase().startsWith("skill")
+            ? "skill"
             : "project");
     const organizationLabel = organizationName || "the organisation";
     const peopleDescription = isPublic
         ? `Everyone in ${organizationLabel} can already open and run this ${resourceNoun}. Add members who should edit or own it; they are added as Editors, and you can change a person's role in the list below.`
         : `Share this ${resourceNoun} with members of ${organizationLabel}. They are added as Editors; change a person's role in the list below. It cannot be shared outside the organisation.`;
-    // Everyone can already open and edit a public item, so the only standing
-    // left to hand out is ownership of it.
-    const ownerDescription = `Add ${organizationLabel} members as owners with rights to manage access, settings and delete the ${resourceNoun}. Everyone in ${organizationLabel} can already open and edit it.`;
+    const ownerDescription = resourceNoun === "skill"
+        ? `Add ${organizationLabel} members as owners to manage access to this skill. Only its creator and authorised organisation admins can edit published instructions and assets.`
+        : `Add ${organizationLabel} members as owners with rights to manage access, settings and delete the ${resourceNoun}. Everyone in ${organizationLabel} can already open and edit it.`;
     const denyDescription = `Deny ${organizationLabel} members from accessing this ${resourceNoun}, although it is open to everyone else.`;
     // A wall only means something on a public item; on a private one, not
     // being added is the wall. An existing list is still shown, so that
     // making the item public again is not a surprise.
     const showDenySection = isPublic || denyCount > 0;
+    const pickerPlaceholder = canManage
+        ? "Search members…"
+        : `You don't have permission to share this ${resourceNoun}`;
+    const pickerDisabled = disabled || loading || !canManage;
 
     return (
         <div
@@ -616,10 +629,10 @@ export function OrganizationAccessEditor({
                     <OrganizationMemberPicker
                         id="organization-owner-picker"
                         label={ownerLabel}
-                        placeholder="Search members…"
+                        placeholder={pickerPlaceholder}
                         description={ownerDescription}
                         members={availableMembers}
-                        disabled={disabled || loading}
+                        disabled={pickerDisabled}
                         onSelect={(member) => onAssign(member, "owner")}
                     />
                 ) : (
@@ -629,10 +642,10 @@ export function OrganizationAccessEditor({
                     <OrganizationMemberPicker
                         id="organization-people-picker"
                         label="People"
-                        placeholder="Search members…"
+                        placeholder={pickerPlaceholder}
                         description={peopleDescription}
                         members={availableMembers}
-                        disabled={disabled || loading}
+                        disabled={pickerDisabled}
                         onSelect={(member) => onAssign(member, "editor")}
                     />
                 )}
@@ -701,9 +714,9 @@ export function OrganizationAccessEditor({
                                 id="organization-deny-picker"
                                 label="Deny list"
                                 showLabel={false}
-                                placeholder="Search members…"
+                                placeholder={pickerPlaceholder}
                                 members={availableMembers}
-                                disabled={disabled || loading}
+                                disabled={pickerDisabled}
                                 onSelect={(member) => onAssign(member, "deny")}
                             />
                             <OrganizationAssignmentList

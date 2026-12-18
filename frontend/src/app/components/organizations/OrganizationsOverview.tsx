@@ -20,9 +20,7 @@ import {
 } from "@/app/lib/mikeApi";
 import { ORG_ROLE_LABELS } from "@/app/lib/permissions";
 import { userFacingApiError } from "@/app/lib/userFacingError";
-import { GlassCardUI } from "@/shared/ui/GlassCardUI";
-import { LIQUID_GLASS_SUBTLE_CLASS } from "@/shared/ui/LiquidGlassUI";
-import { PillButtonUI } from "@/shared/ui/PillButtonUI";
+import { GlassCardUI, LIQUID_GLASS_SUBTLE_CLASS, PillButtonUI } from "@mike/ui";
 import { DeletedOrganizations } from "./DeletedOrganizations";
 import { CreateOrganizationModal } from "./OrganizationModals";
 import { organizationSettingsHref } from "./OrganizationSettingsShell";
@@ -33,7 +31,7 @@ const CARD_GRID_CLASS = "grid grid-cols-1 gap-3 @min-[32rem]:grid-cols-2";
 /**
  * The Organizations section of a person's settings: the organizations they
  * belong to, the invitations waiting for them, and a way to start a new
- * one. Set as settings cards, like Connectors and Bring Your Own Keys.
+ * one. Set as settings cards, like Connectors and API Keys.
  *
  * An organization's settings belong to its workspace, so only the card of the
  * workspace the person is in has a Manage button. Every other organization
@@ -182,7 +180,7 @@ export function OrganizationsOverview() {
         ) : listedOrgs.length === 0 ? (
           <SettingsDescription>
             No organizations yet. Create one to share projects and
-            workflows with your team.
+            skills with your team.
           </SettingsDescription>
         ) : (
           <div className={CARD_GRID_CLASS}>

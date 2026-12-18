@@ -3,7 +3,7 @@
 import * as React from "react";
 import { ArrowRight, Square } from "lucide-react";
 
-import { COMPOSER_SEND_BUTTON_CLASS } from "@mike/composer-send-button-ui";
+import { COMPOSER_SEND_BUTTON_CLASS } from "@mike/ui";
 
 import { cn } from "../lib/utils";
 
@@ -19,7 +19,7 @@ interface ChatInputProps {
     leftSlot?: React.ReactNode;
     /** Accessory controls rendered immediately before the send/stop button. */
     rightSlot?: React.ReactNode;
-    /** Workflow and document pills rendered inside the glass composer. */
+    /** Skill and document pills rendered inside the glass composer. */
     attachments?: React.ReactNode;
     /**
      * Lets the composer send with no typed text, when what is attached

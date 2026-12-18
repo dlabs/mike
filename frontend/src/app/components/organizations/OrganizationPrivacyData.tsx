@@ -28,9 +28,7 @@ import {
 } from "@/app/lib/mikeApi";
 import { isOrgOwner } from "@/app/lib/permissions";
 import { notifyError } from "@/app/lib/userFacingError";
-import { GlassCardUI } from "@/shared/ui/GlassCardUI";
-import { PillButtonUI } from "@/shared/ui/PillButtonUI";
-import { ToggleSwitchUI } from "@/shared/ui/ToggleSwitchUI";
+import { GlassCardUI, PillButtonUI, ToggleSwitchUI } from "@mike/ui";
 import {
   organizationSettingsHref,
   useOrganizationSettings,
@@ -212,7 +210,7 @@ export function OrganizationPrivacyData() {
           <PillButtonUI
             tone="white"
             size="sm"
-            onClick={() => router.push(organizationSettingsHref(orgId))}
+            onClick={() => router.push(organizationSettingsHref(orgId, "general"))}
           >
             Back to General
           </PillButtonUI>

@@ -5,9 +5,11 @@ import { downloadFile, uploadFile } from "../../lib/storage";
 import { docxToPdf, convertedPdfKey } from "../../lib/convert";
 import { markStage, reportError, setOperation } from "../../lib/observability/sentry";
 import { createServerSupabase, type Db } from "../../lib/supabase";
+import { log } from "../../lib/log";
 
 /**
- * Convert one uploaded DOCX/DOC to PDF and finalize the document.
+ * Convert one stored legacy Office file (.doc/.ppt) to PDF and finalize the
+ * document. DOCX and PPTX are never queued: the browser renders them.
  *
  * Extracted from the worker callback so it can be unit-tested with injected
  * deps. Mirrors the synchronous upload path's semantics: a *conversion*
@@ -116,7 +118,7 @@ export async function runConversionJob(
             );
     }
     if (pdfBuf)
-        console.log("[conversion-worker] converted", { documentId, versionId });
+        log.info("conversion-worker", "converted", { documentId, versionId });
 }
 
 /**

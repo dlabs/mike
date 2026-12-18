@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import {
-  ClipboardCheck,
+  BookOpen,
   Eye,
   Trash2,
   X,
@@ -25,8 +25,7 @@ import {
 } from "@/app/components/shared/TablePrimitive";
 import { EmptyState } from "@/app/components/ui/empty-state";
 import type { PlaybookRunListItem } from "@/app/lib/mikeApi";
-import { DropdownItem } from "@/shared/ui/dropdown";
-import { PillButtonUI } from "@/shared/ui/PillButtonUI";
+import { DropdownItem, PillButtonUI } from "@mike/ui";
 import { formatDateTime, runOutcome, runTitle } from "./PlaybookRuns";
 
 // The document takes the free width; the details sit together on the right,
@@ -138,7 +137,7 @@ export function PlaybookRunActionItems({
             { label: "Open", icon: Eye, run: () => onOpen(run) },
             {
               label: "Open playbook",
-              icon: ClipboardCheck,
+              icon: BookOpen,
               run: () => onOpenPlaybook(run),
             },
             {

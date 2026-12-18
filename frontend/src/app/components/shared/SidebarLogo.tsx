@@ -2,7 +2,7 @@
 
 import { useOrganizationLogo } from "@/app/hooks/useOrganizationLogo";
 import type { Org } from "@/app/lib/mikeApi";
-import { MikeIcon } from "@/shared/ui/MikeIconUI";
+import { MikeIcon } from "@mike/ui";
 
 /**
  * The mark at the top of the sidebar: the active organization's own logo
@@ -14,7 +14,7 @@ import { MikeIcon } from "@/shared/ui/MikeIconUI";
  */
 export function SidebarLogo({
     organization,
-    size = 18,
+    size = 16,
 }: {
     /** The active organization, or null in the personal workspace. */
     organization: Pick<Org, "id" | "name" | "logo_updated_at"> | null;

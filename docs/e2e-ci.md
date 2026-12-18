@@ -22,17 +22,20 @@ matrix:
    that the supported upgrade path (its pinned baseline plus later migrations)
    converges with this fresh-install path;
 4. writes `backend/.env` and `frontend/.env.local` from the live Supabase values;
-5. builds the backend and runs the pinned `sync:workflows` release job, matching
+5. builds the backend and runs the pinned `sync:skills` release job, matching
    production ordering so the default and add-on catalog exists before startup;
 6. serves the production build (`next build` / `next start`) in one job and
    the development renderer (`next dev`) in another. The development job warms
-   static routes, sets `REACT_STRESS=1` for 4x Chromium CPU pressure, and fails
-   on React/observer loop diagnostics. Development overlays remain observable;
+   static and dynamic page routes, then probes `/api/auth/session` through Next
+   and requires an anonymous 401 response to warm the catch-all API gateway and
+   confirm the backend roundtrip. It sets `REACT_STRESS=1` for 4x Chromium CPU
+   pressure and fails on React/observer loop diagnostics. Development overlays remain observable;
    they are not suppressed to make selectors pass. Both jobs use the backend
    API (`:3001`) and web server (`:3000`) with isolated disposable services;
-7. runs `npx playwright test --project=chromium` on three parallel workers and
-   uploads the HTML report + traces as an artifact (`playwright-report-production` /
-   `playwright-report-development`) on pass, fail, or timeout.
+7. runs `npx playwright test --project=chromium` on three production workers
+   or two development workers and uploads the HTML report + traces as an artifact
+   (`playwright-report-production` / `playwright-report-development`) on pass,
+   fail, or timeout.
 
 ### Test users and parallel workers
 
@@ -43,15 +46,20 @@ pattern. Worker 0 is the historical `e2e@mike.local` (or `E2E_EMAIL` /
 (`workerAccount()` in `e2e/users.ts`). The worker-scoped fixture in
 `e2e/fixtures.ts` creates the account through the local Supabase admin API,
 signs in once, finishes onboarding and reuses the session for every test in
-that worker. Separate users have separate project, chat and workflow lists and
+that worker. Separate users have separate project, chat and skill lists and
 separate sessions, so workers can't race on each other's data. Tests inside a
 file still run in order. `e2e/auth.setup.ts` only creates the dedicated logout
 user, whose global sign-out must never revoke a shared session. No login secret
 is needed.
 
-`E2E_WORKERS` sets the worker count (CI sets 3; the default is 1, because
-`next dev` compiles routes on demand). A spec that needs a specific user's
-details takes the `e2eAccount` fixture instead of hardcoding an email.
+`E2E_WORKERS` sets the worker count (CI sets 3 for production and 2 for
+development; the default is 1, because `next dev` compiles routes on demand).
+The development job shares its four CPUs with Next, the API and Postgres.
+Three browsers at 4x CPU throttle caused unrelated page commits to miss their
+assertion deadlines even after successful API and route responses. Two workers
+keep the deliberate per-browser throttle, zero retries, and unchanged assertions
+while reducing runner contention. A spec that needs a specific user's details
+takes the `e2eAccount` fixture instead of hardcoding an email.
 
 ### Synthetic specs
 
@@ -175,6 +183,14 @@ export both variables above (use `ANTHROPIC_API_KEY=e2e-local-key`) before start
 the backend and Playwright. Local runs can instead use a live Anthropic key with
 no endpoint override. Local runs without either configuration skip the chat
 flows; CI rejects that incomplete configuration.
+
+`npm run test:e2e:local` prepares the rest the way this workflow does. It
+loads the schema into a fresh Supabase CLI database and syncs the skill
+catalog from GitHub. When `backend/.env` still has the template's placeholder
+storage endpoint, it also starts a RustFS container named `mike-e2e-storage`
+on port 9000 and creates the bucket with the deployment's CORS policy. A
+`.env` that names real storage, or sets `STORAGE_DRIVER`, is left alone.
+Remove the container with `docker rm -f mike-e2e-storage`.
 
 ## Make it merge-blocking
 

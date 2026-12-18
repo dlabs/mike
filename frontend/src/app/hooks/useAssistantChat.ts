@@ -1,4 +1,5 @@
 "use client";
+import { BACKEND_REPORTING_OWNER } from "@mike/client";
 
 import {
   useCallback,
@@ -15,7 +16,6 @@ import { stopChatTurn, streamChat, streamProjectChat } from "@/app/lib/mikeApi";
 import {
   createTurnCursor,
   createTurnEventSink,
-  isAbortError,
   readAssistantTurn,
 } from "@/app/lib/assistantTurnStream";
 import {
@@ -30,7 +30,7 @@ import {
   type LiveAssistantTurn,
 } from "@/app/lib/assistantTurns";
 import { assistantHistoryContent } from "@/app/lib/assistantHistoryContent";
-import { reportError } from "@/app/lib/errorReporting";
+import { isReported, markErrorHandled, reportError } from "@/app/lib/errorReporting";
 import { useChatHistoryContext } from "@/app/contexts/ChatHistoryContext";
 import { useWorkspaceIdentity } from "@/app/hooks/useWorkspaceIdentity";
 import { useWorkspaceOrgId } from "@/app/contexts/WorkspaceContext";
@@ -43,6 +43,7 @@ import {
 } from "@/app/lib/userFacingError";
 import {
   CHAT_CHANGED_MESSAGE,
+  CHAT_CHANGED_TITLE,
   TURN_FAILED_MESSAGE,
   checkHistoryLabel,
   errorFrameFailure,
@@ -316,7 +317,9 @@ export function useAssistantChat({
    */
   const retryTurn = async (turn: TurnSnapshot): Promise<string | null> => {
     if (!mountedRef.current) {
-      notifyInfo("Open this chat and wait for its current answer before retrying.");
+      // The chat was left; nothing says an answer is still running (that
+      // case is the `hasAssistantTurn` check below).
+      notifyInfo("Chat closed", "Open this chat again to retry.");
       return null;
     }
     const transcript = messagesRef.current;
@@ -324,13 +327,14 @@ export function useAssistantChat({
     // The host swaps threads by writing straight through the setters, so the
     // hook can be showing another chat entirely by the time this fires.
     if (turn.threadKey !== threadKeyFor(chatIdRef.current)) {
-      notifyInfo(CHAT_CHANGED_MESSAGE);
+      notifyInfo(CHAT_CHANGED_TITLE, CHAT_CHANGED_MESSAGE);
       return null;
     }
     if (turn.turnId !== requestGenerationRef.current) {
       // A newer turn owns the thread. Re-sending would abort a healthy
       // stream and answer a question the user has already moved past.
       notifyInfo(
+        "Message replaced",
         "A newer message has replaced this one. Send it again if you still need an answer.",
       );
       return null;
@@ -342,11 +346,14 @@ export function useAssistantChat({
     ) {
       // Same chat id, different transcript: the thread was reloaded or
       // rewritten under the toast.
-      notifyInfo(CHAT_CHANGED_MESSAGE);
+      notifyInfo(CHAT_CHANGED_TITLE, CHAT_CHANGED_MESSAGE);
       return null;
     }
     if (hasAssistantTurn(chatIdRef.current)) {
-      notifyInfo("Wait for this chat's current answer before retrying.");
+      notifyInfo(
+        "Answer still running",
+        "Wait for this chat's current answer before retrying.",
+      );
       return null;
     }
     if (turn.recoveryChatId) return recoverServerTurn(turn, turn.recoveryChatId);
@@ -538,7 +545,7 @@ export function useAssistantChat({
             ? assistantHistoryContent(currentMessage)
             : currentMessage.content,
         files: currentMessage.files,
-        workflow: currentMessage.workflow,
+        skill: currentMessage.skill,
         playbook: currentMessage.playbook,
       }));
 
@@ -634,19 +641,27 @@ export function useAssistantChat({
             //
             // A `safe_to_display` frame is a configuration refusal (no API
             // key, a model this deployment disallows): re-sending it would
-            // fail identically, so it gets support without a Retry.
-            notifyError(
-              errorFrameFailure(frameMessage, safeToDisplay, { code, requestId, reportingOwner }),
-              {
-                action: "get a response",
-                operation: turnOperation,
-                dedupeKey: "assistant-chat",
-          support: true,
-                onRetry: async () => {
-                  await retryTurn(retrySnapshot);
+            // fail identically, so it gets support without a Retry, unless
+            // its code says the account is the user's or their
+            // organization's to fix.
+            //
+            // A rejected key already raised the key notice above, which
+            // says the same thing and leads to Settings; a second notice
+            // would only repeat it.
+            const keyNoticeShown = code === "invalid_api_key" && isCurrentRequest();
+            if (!keyNoticeShown) {
+              notifyError(
+                errorFrameFailure(frameMessage, safeToDisplay, { code, requestId, reportingOwner }),
+                {
+                  action: "get a response",
+                  operation: turnOperation,
+                  dedupeKey: "assistant-chat",
+                  onRetry: async () => {
+                    await retryTurn(retrySnapshot);
+                  },
                 },
-              },
-            );
+              );
+            }
             if (isCurrentRequest()) setIsResponseLoading(false);
           },
         },
@@ -683,32 +698,43 @@ export function useAssistantChat({
       // renders the thread: a reader attached to the turn must see the
       // error, not a spinner.
       sink.finalizeStreamingContent();
-      if (controller.signal.aborted || isAbortError(error)) {
+      if (controller.signal.aborted) {
+        markErrorHandled(error);
         sink.finalizeStreamingReasoning();
         sink.appendCancellation();
       } else {
-        // The stream broke for a reason other than the user stopping it:
-        // the user sees a generic message, Sentry gets the real one.
-        reportError(error, {
+        const displayError = error instanceof Error && error.name === "AbortError"
+          ? new UserVisibleError(TURN_FAILED_MESSAGE, { kind: "network", retryable: true, cause: error })
+          : error;
+        const described = describeError(displayError, {
+          action: "get a response",
+          fallback: TURN_FAILED_MESSAGE,
+        });
+        const owner = error && typeof error === "object" && "reportingOwner" in error ? error.reportingOwner : undefined;
+        // This boundary shows these refusals with their recovery actions. Other
+        // terminal failures, including body reads and unowned gateway 5xxs,
+        // remain visible after readAssistantTurn has exhausted recovery.
+        const handledRefusal = described.status !== null && described.status >= 400 && described.status < 500;
+        if (owner === BACKEND_REPORTING_OWNER || handledRefusal) markErrorHandled(error);
+        else if (!isReported(error)) reportError(error, {
+          ...(described.status !== null && described.status < 500 ? { level: "warning" as const } : {}),
           tags: {
-            component: "assistant-chat",
-            operation: turnOperation,
-            project: Boolean(projectId),
+            component: "assistant-chat", operation: turnOperation,
+            stage: "chat-stream", project: Boolean(projectId),
+            http_status: described.status ?? undefined,
+            error_code: described.code ?? undefined,
+            request_id: described.requestId ?? undefined,
           },
         });
         sink.endStreamingAfterFailure();
         if (cursor.chatId && cursor.turnId) {
           retrySnapshot.recoveryChatId = cursor.chatId;
         }
-        const described = describeError(error, {
-          action: "get a response",
-          fallback: TURN_FAILED_MESSAGE,
-        });
         const uncertain = isUncertainDelivery(
           error,
           Boolean(retrySnapshot.recoveryChatId),
         );
-        const failure = uncertain ? uncertainDeliveryError(error) : error;
+        const failure = uncertain ? uncertainDeliveryError(error) : displayError;
         if (uncertain && retrySnapshot.chatId) {
           retrySnapshot.recoveryChatId = retrySnapshot.chatId;
         }

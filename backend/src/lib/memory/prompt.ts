@@ -4,6 +4,7 @@ import type { Db } from "../dbq/types";
 import { reportError } from "../observability/sentry";
 import { teamOrgIdOf } from "../personalOrgs";
 import { getMemoryCurrent } from "./files";
+import { log } from "../log";
 
 /**
  * A delimiter the memory body cannot forge that is also stable while the body
@@ -27,7 +28,9 @@ function fenceMemory(content: string, scope: "app" | "project"): string {
     .split(`<memory-document nonce="${nonce}">`)
     .join("[redacted-memory-boundary]")
     .split(`</memory-document nonce="${nonce}">`)
-    .join("[redacted-memory-boundary]");
+    .join("[redacted-memory-boundary]")
+    // As `spotlight` does: no literal fence tag survives inside the body.
+    .replace(/<(\/?)(memory-document)/gi, "&lt;$1$2");
   return [
     `<memory-document nonce="${nonce}" scope="${scope}">`,
     safeContent,
@@ -111,7 +114,7 @@ async function buildMemoryDocuments(args: {
             ),
             { level: "warning" },
           );
-          console.warn("[memory-context] scoped memory could not be loaded", {
+          log.warn("memory-context", "scoped memory could not be loaded", {
             scope: candidate.scope,
           });
           return null;

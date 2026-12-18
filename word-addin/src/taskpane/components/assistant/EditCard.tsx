@@ -1,5 +1,5 @@
 import React from "react";
-import { EditCardUI } from "@mike/edit-card-ui";
+import { EditCardUI } from "@mike/ui";
 import type { RedlineEdit } from "../../lib/redline";
 import { EDIT_CARD_SURFACE } from "./message/messageStyles";
 import type { EditBusyAction, EditCardStatus } from "../../lib/wordChatTypes";
@@ -196,7 +196,7 @@ export function EditCard({
       status={status}
       statusMessage={message}
       statusMessageClassName={messageClass}
-      className={`${EDIT_CARD_SURFACE} p-3`}
+      surfaceClassName={`${EDIT_CARD_SURFACE} p-3`}
       ariaBusy={
         disabled ||
         status === "receiving" ||

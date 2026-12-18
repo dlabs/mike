@@ -1,5 +1,4 @@
 import { isUuid } from "../../lib/uuid";
-import { wordChatHasWorkspaceAttachments } from "../../lib/wordWorkspace";
 // Business logic + data-access for the word-chat module.
 //
 // Service layer behind wordChat.routes.ts. Every function takes an explicit
@@ -14,6 +13,7 @@ import { wordChatHasWorkspaceAttachments } from "../../lib/wordWorkspace";
 // chat-activity write (`recordWordChatActivity`) live here.
 
 import { randomUUID } from "node:crypto";
+import { queryFailureCause, selectAllByKey, selectInBatches } from "../../lib/batchedQuery";
 import type { Db } from "../../lib/supabase";
 import { resolveRequestTimeZone } from "../../lib/userTime";
 import {
@@ -27,8 +27,9 @@ import {
   buildMessages,
   buildUserPersonalisationPrompt,
   buildWordChatSystemPrompt,
-  buildWorkflowStore,
+  buildSkillStore,
   attachPriorReasoning,
+  createAssistantHistoryLoader,
   enrichWithPriorEvents,
   loadUserMessageSentTimes,
   generateSpotlightNonce,
@@ -46,13 +47,28 @@ import {
   resolveEffectiveReasoningLevel,
 } from "../../lib/modelSelection";
 import { replaysReasoning } from "../../lib/llm/registry";
+import { disownsReplayedToolRecord } from "../../lib/llm/models";
 import {
   getPlaybook,
   PlaybookRequestError,
 } from "../playbooks/playbooks.service";
+import {
+  creatorCanReachWorkspace,
+  resolveStandaloneOrgId,
+} from "../../lib/access";
+import { PERSONAL_WORKSPACE, type WorkspaceFilter } from "../../lib/workspace";
+import {
+  CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL,
+  DOCUMENT_WORKSPACE_MISMATCH_CODE,
+  findNewAttachmentsOutsideWorkspace,
+} from "../../lib/documentWorkspace";
 import type { WordEditApplyMode } from "../chat/chat.service";
 import { withKind, type ErrorKind } from "../../lib/appError";
 import { reportError } from "../../lib/observability/sentry";
+import { log } from "../../lib/log";
+
+/** A device-only (storage: "local") chat was asked for in an organization. */
+export const WORD_ORG_CHAT_REQUIRES_CLOUD_CODE = "word_org_chat_requires_cloud";
 
 /**
  * A lookup that could not be answered. `error` is what the route hands
@@ -176,6 +192,12 @@ async function getAccessibleWordChat(
       error: withKind(error, "word.chat_lookup_failed", "Word chat lookup failed"),
     };
   if (!data) return { ok: true, value: null };
+  // A chat in a team organization's workspace stays with the organization:
+  // its author reaches it only while still a member, and otherwise it reads
+  // as missing, like any chat that is not theirs.
+  if (!(await creatorCanReachWorkspace(db, userId, data.org_id as string | null))) {
+    return { ok: true, value: null };
+  }
   return {
     ok: true,
     value: { ...(data as Record<string, unknown>), project_id: null },
@@ -228,6 +250,8 @@ export async function listWordChats(
   args: {
     userId: string;
     clientDocumentId: string;
+    /** Resolved by resolveWorkspaceFilter; null lists every workspace. */
+    workspace: WorkspaceFilter;
     limit: number;
     offset: number;
   },
@@ -247,21 +271,39 @@ export async function listWordChats(
   let query = db
     .from("word_chats")
     .select(
-      "id, user_id, title, model, reasoning_level, created_at, updated_at",
+      "id, user_id, org_id, title, model, reasoning_level, created_at, updated_at",
     )
     .eq("word_document_id", wordDocumentRowId)
-    .eq("user_id", args.userId)
-    .order("updated_at", { ascending: false });
+    .eq("user_id", args.userId);
+  // A Word chat's org_id is null or a team organization (resolveStandaloneOrgId
+  // never stores a person's own), so these are workspaceMatches in SQL. The
+  // organization's membership was checked by resolveWorkspaceFilter.
+  if (args.workspace === PERSONAL_WORKSPACE) query = query.is("org_id", null);
+  else if (args.workspace) query = query.eq("org_id", args.workspace);
+  query = query.order("updated_at", { ascending: false });
   query =
     args.offset > 0
       ? query.range(args.offset, args.offset + args.limit - 1)
       : query.limit(args.limit);
   const { data, error } = await query;
   if (error) return serviceFailure("word.chat_lookup_failed", "Word chat list failed", error);
-  return {
-    ok: true,
-    chats: (data ?? []).map((chat) => ({ ...chat, project_id: null })),
+  // Unnarrowed (a pane from before workspaces), the list still leaves out
+  // chats in an organization the caller has left, as the detail route does.
+  const reachable = new Map<string | null, Promise<boolean>>();
+  const reach = (orgId: string | null) => {
+    if (!reachable.has(orgId)) {
+      reachable.set(orgId, creatorCanReachWorkspace(db, args.userId, orgId));
+    }
+    return reachable.get(orgId) as Promise<boolean>;
   };
+  const chats = [];
+  for (const chat of (data ?? []) as Record<string, unknown>[]) {
+    const orgId = (chat.org_id as string | null | undefined) ?? null;
+    if (args.workspace || (await reach(orgId))) {
+      chats.push({ ...chat, project_id: null });
+    }
+  }
+  return { ok: true, chats };
 }
 
 // GET /word-chat/:chatId
@@ -309,14 +351,31 @@ export async function getWordChatWithMessages(
   );
   const editsByMessage = new Map<string, Record<string, unknown>[]>();
   if (assistantMessageIds.length > 0) {
-    const { data: edits, error: editsError } = await db
-      .from("word_document_edits")
-      .select("*")
-      .in("word_chat_message_id", assistantMessageIds)
-      .order("block_index", { ascending: true });
-    if (editsError)
-      return serviceFailure("db.query_failed", "Word document edits load failed", editsError);
-    for (const edit of (edits ?? []) as Record<string, unknown>[]) {
+    let edits: Record<string, unknown>[];
+    try {
+      // Paged per batch: 50 long assistant turns can carry more edits than
+      // max_rows, and a truncated read dropped the rest from the transcript.
+      edits = await selectInBatches<Record<string, unknown>>(
+        "Word document edits load",
+        assistantMessageIds,
+        (batch) =>
+          selectAllByKey<Record<string, unknown>>("Word document edits load", () =>
+            db
+              .from("word_document_edits")
+              .select("*")
+              .in("word_chat_message_id", batch),
+          ),
+      );
+      // Grouped per message below; within a message, document order.
+      edits.sort(
+        (a, b) =>
+          Number(a.block_index ?? 0) - Number(b.block_index ?? 0) ||
+          String(a.id).localeCompare(String(b.id)),
+      );
+    } catch (editsError) {
+      return serviceFailure("db.query_failed", "Word document edits load failed", queryFailureCause(editsError));
+    }
+    for (const edit of edits) {
       const messageId = edit.word_chat_message_id;
       if (typeof messageId !== "string") continue;
       const current = editsByMessage.get(messageId) ?? [];
@@ -368,7 +427,9 @@ export async function updateWordChatModel(
   if (!chatLookup.ok) return { ok: false, kind: "error", error: chatLookup.error };
   if (!chatLookup.value) return { ok: false, kind: "not_found" };
 
-  const settings = await getUserModelSettings(args.userId, db);
+  // The chat's organization decides which keys, and so which models, it has.
+  const orgId = (chatLookup.value.org_id as string | null | undefined) ?? null;
+  const settings = await getUserModelSettings(args.userId, db, { orgId });
   const resolution = await resolveEffectiveChatModel({
     requested: args.requestedModel,
     chatModel: chatLookup.value.model as string | null,
@@ -376,6 +437,7 @@ export async function updateWordChatModel(
     apiKeys: settings.api_keys,
     userId: args.userId,
     db,
+    orgId,
   });
   if (!resolution.ok) {
     return {
@@ -558,7 +620,7 @@ export async function updateWordEditOutcome(
 //
 // The DB work that precedes the SSE stream: resolving or creating the Word
 // document row and its chat, persisting the user message, building doc context
-// + messages, and assembling the workflow store. It RETURNS the prepared data;
+// + messages, and assembling the skill store. It RETURNS the prepared data;
 // the route owns the assistant-message reservation, the header flush, the
 // runLLMStream loop, and the persistence that follows it.
 
@@ -573,8 +635,10 @@ export type PreparedWordChatStream = {
   docIndex: Awaited<ReturnType<typeof buildDocContext>>["docIndex"];
   docStore: Awaited<ReturnType<typeof buildDocContext>>["docStore"];
   apiMessages: ReturnType<typeof buildMessages>;
-  workflowStore: Awaited<ReturnType<typeof buildWorkflowStore>>;
+  skillStore: Awaited<ReturnType<typeof buildSkillStore>>;
   apiKeys: Awaited<ReturnType<typeof getUserModelSettings>>["api_keys"];
+  /** The organization the chat belongs to, or null for Personal. */
+  orgId: string | null;
   selectedModel: string;
   selectedReasoningLevel: ReturnType<typeof resolveEffectiveReasoningLevel>;
   nonce: ReturnType<typeof generateSpotlightNonce>;
@@ -603,6 +667,11 @@ export async function prepareWordChatStream(
       ReturnType<typeof resolveEffectiveReasoningLevel> | undefined;
     /** The task pane's IANA time zone; unvalidated request input. */
     requestedTimeZone?: unknown;
+    /**
+     * The organization whose workspace a NEW chat is started in; unvalidated
+     * request input. Ignored when a stored chat is resumed: its own wins.
+     */
+    requestedOrgId?: unknown;
   },
 ): Promise<
   | { ok: true; prepared: PreparedWordChatStream }
@@ -645,12 +714,90 @@ export async function prepareWordChatStream(
     };
   }
 
-  // Validate before model selection, persistence or memory scheduling. Existing
-  // history is checked too: Word has no organization-scoped destination.
+  // The workspace the chat belongs to: a resumed chat's own, fixed when it
+  // was created; otherwise the one the pane asked for, as for a standalone
+  // web chat. Everything below — attachments, keys and models, skills,
+  // connectors, memory and audit — follows it.
+  let orgId: string | null = null;
+  const resuming = !!chatId && persistChat;
+  if (chatId && resuming) {
+    const documentLookup = await getWordDocumentRowId(
+      clientDocumentId,
+      userId,
+      db,
+    );
+    if (!documentLookup.ok) {
+      return {
+        ok: false,
+        status: 500,
+        detail: "Failed to resume Word chat",
+        error: documentLookup.error,
+      };
+    }
+    if (!documentLookup.value) {
+      return { ok: false, status: 404, detail: "Chat not found" };
+    }
+    wordDocumentRowId = documentLookup.value;
+    const existingLookup = await getAccessibleWordChat(
+      chatId,
+      wordDocumentRowId,
+      userId,
+      db,
+    );
+    if (!existingLookup.ok) {
+      return {
+        ok: false,
+        status: 500,
+        detail: "Failed to resume Word chat",
+        error: existingLookup.error,
+      };
+    }
+    const existing = existingLookup.value;
+    if (!existing) {
+      return { ok: false, status: 404, detail: "Chat not found" };
+    }
+    orgId = (existing.org_id as string | null | undefined) ?? null;
+    chatTitle = typeof existing.title === "string" ? existing.title : null;
+    chatModel = typeof existing.model === "string" ? existing.model : null;
+    chatReasoningLevel =
+      typeof existing.reasoning_level === "string"
+        ? existing.reasoning_level
+        : null;
+  } else {
+    const standalone = await resolveStandaloneOrgId(db, {
+      userId,
+      orgId: args.requestedOrgId,
+    });
+    if (!standalone.ok) {
+      return { ok: false, status: 400, detail: standalone.detail };
+    }
+    // The web app has no device-only chats, so neither has an organization:
+    // its chats are the organization's, and kept where it can manage them.
+    if (standalone.orgId && !persistChat) {
+      return {
+        ok: false,
+        status: 400,
+        code: WORD_ORG_CHAT_REQUIRES_CLOUD_CODE,
+        detail:
+          "Chats in an organization's workspace are saved to your account. Turn on cloud history to chat here.",
+      };
+    }
+    orgId = standalone.orgId;
+  }
+
+  // Validate before model selection, persistence or memory scheduling. The
+  // stored history is checked too, not only what the pane resent.
   try {
-    if (await wordChatHasWorkspaceAttachments(db, messages)) {
-      return { ok: false, status: 400, code: "document_workspace_mismatch",
-        detail: "Word chats support Personal workspace attachments only. Start a new chat with Personal documents and workflows." };
+    const outside = await findNewAttachmentsOutsideWorkspace(db, {
+      messages,
+      chatId: resuming ? chatId : null,
+      orgId,
+      messagesTable: "word_chat_messages",
+      storedHistory: "checked",
+    });
+    if (outside.length) {
+      return { ok: false, status: 400, code: DOCUMENT_WORKSPACE_MISMATCH_CODE,
+        detail: CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL };
     }
   } catch (error) {
     return {
@@ -661,7 +808,7 @@ export async function prepareWordChatStream(
     };
   }
 
-  if (persistChat) {
+  if (persistChat && !wordDocumentRowId) {
     const documentRow = await ensureWordDocumentRow(
       clientDocumentId,
       userId,
@@ -678,52 +825,13 @@ export async function prepareWordChatStream(
     wordDocumentRowId = documentRow.id;
   }
 
-  if (chatId && persistChat) {
-    const existingLookup = await getAccessibleWordChat(
-      chatId,
-      wordDocumentRowId as string,
-      userId,
-      db,
-    );
-    if (!existingLookup.ok) {
-      return {
-        ok: false,
-        status: 500,
-        detail: "Failed to resume Word chat",
-        error: existingLookup.error,
-      };
-    }
-    const existing = existingLookup.value;
-    if (!existing) {
-      return { ok: false, status: 404, detail: "Chat not found" };
-    }
-    try {
-      if (await wordChatHasWorkspaceAttachments(db, [], chatId)) {
-        return { ok: false, status: 400, code: "document_workspace_mismatch",
-          detail: "This Word chat contains attachments from another workspace. Start a new chat with Personal attachments." };
-      }
-    } catch (error) {
-      return {
-        ok: false,
-        status: 500,
-        detail: "Could not validate Word chat attachments",
-        error: withKind(error, "db.query_failed", "Word chat attachment check failed"),
-      };
-    }
-    chatTitle = typeof existing.title === "string" ? existing.title : null;
-    chatModel = typeof existing.model === "string" ? existing.model : null;
-    chatReasoningLevel =
-      typeof existing.reasoning_level === "string"
-        ? existing.reasoning_level
-        : null;
-  }
-
   const selection = await resolveUserChatSelection(db, {
     userId,
     chatModel,
     chatReasoningLevel,
     requestedModel: args.requestedModel,
     requestedReasoning: args.requestedReasoning,
+    orgId,
   });
   if (!selection.ok) return selection;
   const { modelSettings, selectedModel, selectedReasoningLevel } = selection;
@@ -760,6 +868,7 @@ export async function prepareWordChatStream(
         word_document_id: wordDocumentRowId,
         model: selectedModel,
         reasoning_level: selectedReasoningLevel,
+        org_id: orgId,
       })
       .select("id, title")
       .single();
@@ -787,7 +896,7 @@ export async function prepareWordChatStream(
       role: "user",
       content: lastUser.content,
       files: lastUser.files ?? null,
-      workflow: lastUser.workflow ?? null,
+      skill: lastUser.skill ?? null,
       playbook: lastUser.playbook ?? null,
       author_user_id: userId,
     });
@@ -816,10 +925,11 @@ export async function prepareWordChatStream(
     });
   }
 
-  // From here on a throw (document context, workflow store) would strand the
+  // From here on a throw (document context, skill store) would strand the
   // reservation taken above: the route's finally block only runs once this
   // function has returned it. Release on the way out instead.
   try {
+    const history = createAssistantHistoryLoader(db, persistChat ? chatId : null, "word_chat_messages");
     const { docIndex, docStore } = await buildDocContext(
       messages,
       userId,
@@ -827,6 +937,7 @@ export async function prepareWordChatStream(
       persistChat ? chatId : null,
       "word_chat_messages",
       userEmail,
+      history,
     );
     const activeDocumentText = args.documentContext;
     if (activeDocumentText !== undefined) {
@@ -859,9 +970,11 @@ export async function prepareWordChatStream(
           persistChat ? chatId : null,
           db,
           "word_chat_messages",
+          history,
         )
       : messages;
     const timeZone = resolveRequestTimeZone(args.requestedTimeZone);
+    const recordForUser = disownsReplayedToolRecord(selectedModel);
     const enrichedMessages = await enrichWithPriorEvents(
       historyMessages,
       persistChat ? chatId : null,
@@ -870,6 +983,7 @@ export async function prepareWordChatStream(
       nonce,
       "word_chat_messages",
       timeZone,
+      recordForUser,
     );
     const { api_keys: configuredApiKeys, personalisation } = modelSettings;
     const apiKeys = { ...configuredApiKeys };
@@ -901,8 +1015,9 @@ export async function prepareWordChatStream(
       nonce,
       "replace",
       { timeZone, now: new Date(), userSentAt },
+      recordForUser,
     );
-    const workflowStore = await buildWorkflowStore(userId, userEmail, db);
+    const skillStore = await buildSkillStore(userId, userEmail, db, orgId, lastUser?.skill?.id);
 
     return {
       ok: true,
@@ -915,8 +1030,9 @@ export async function prepareWordChatStream(
         docIndex,
         docStore,
         apiMessages,
-        workflowStore,
+        skillStore,
         apiKeys,
+        orgId,
         selectedModel,
         selectedReasoningLevel,
         nonce,
@@ -938,7 +1054,7 @@ export async function prepareWordChatStream(
           withKind(releaseError, "db.rpc_failed", "Word memory turn release failed"),
           { level: "warning", tags: { component: "word-chat" } },
         );
-        console.warn("[memory] Word activity release failed", { chatId });
+        log.warn("memory", "Word activity release failed", { chatId });
       }
     }
     throw error;

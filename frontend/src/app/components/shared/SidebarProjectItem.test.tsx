@@ -49,7 +49,7 @@ function review(id: string, title: string, updatedAt: string): TabularReview {
     project_id: "p",
     user_id: "u",
     columns_config: null,
-    workflow_id: null,
+    skill_id: null,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: updatedAt,
   };
@@ -139,6 +139,27 @@ describe("SidebarProjectItem", () => {
         sortDirection: "desc",
       }),
     );
+  });
+
+  it("does not re-merge the loaded items when it re-renders unchanged", async () => {
+    const current = project();
+    const { rerender } = renderItem(current);
+    await screen.findByRole("link", { name: "Chat: Due diligence" });
+    const parse = vi.spyOn(Date, "parse");
+    try {
+      rerender(
+        <SidebarProjectItem
+          project={current}
+          pathname="/assistant/other"
+          expanded
+          onExpandedChange={vi.fn()}
+          onOpenProject={vi.fn()}
+        />,
+      );
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it("marks the open chat as the current page", async () => {

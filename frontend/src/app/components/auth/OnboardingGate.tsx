@@ -12,22 +12,33 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
     const { user } = useAuth();
     const { profile, loading } = useUserProfile();
     const isOnboardingRoute = pathname.startsWith("/onboarding");
-    // Credential-recovery pages must stay reachable even when onboarding is
-    // incomplete: a recovery link logs the user in, and bouncing them to
-    // onboarding here would discard the recovery session before they can set
-    // a password (they'd stay locked out of their account forever).
+    // Credential pages must stay reachable even when onboarding is
+    // incomplete: a recovery or sign-up confirmation link logs the user in,
+    // and bouncing them to onboarding here would take them away before they
+    // can set a password (they'd have an account with no password they know).
     const isAuthTransitionRoute =
         pathname === "/login" ||
         pathname === "/login/sso" ||
         pathname === "/signup" ||
         pathname === "/signup/check-email" ||
+        pathname === "/signup/password" ||
+        pathname === "/setup" ||
         pathname === "/auth/callback" ||
         pathname === "/forgot-password" ||
         pathname === "/reset-password" ||
         pathname === "/verify-mfa";
     const needsOnboarding = profile?.onboardingComplete === false;
 
+    // Confirmed by email but left /signup/password without choosing one:
+    // nothing else is reachable until the account has a password.
+    const needsPassword =
+        user?.passwordPending === true && !isAuthTransitionRoute;
+
     useEffect(() => {
+        if (needsPassword) {
+            router.replace("/signup/password");
+            return;
+        }
         if (!user || loading || !profile) return;
 
         if (needsOnboarding && !isOnboardingRoute && !isAuthTransitionRoute) {
@@ -42,12 +53,14 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
         isAuthTransitionRoute,
         loading,
         needsOnboarding,
+        needsPassword,
         profile,
         router,
         user,
     ]);
 
     if (!user) return <>{children}</>;
+    if (needsPassword) return <FullScreenLoader />;
     if (loading || !profile) return <FullScreenLoader />;
     if (needsOnboarding && !isOnboardingRoute && !isAuthTransitionRoute) {
         return <FullScreenLoader />;

@@ -2,9 +2,19 @@
 // and a FRESH userData dir, let the supervisor initdb + boot the whole stack
 // (postgres, gotrue, postgrest, gateway, backend, frontend — no Docker, no
 // network beyond loopback), then drive the real product over CDP: sign up and
-// onboard, create a project, upload a document into the library, download it back
-// — which round-trips the filesystem storage driver AND the blob-token
-// signed-URL route.
+// onboard, create a project, upload a document into the library, download it
+// back, and wait for the background job to extract its text — which
+// round-trips the filesystem storage driver, the blob-token signed-URL route,
+// AND the isolated parser child.
+//
+// The extraction step reads document_version_texts straight from the local
+// postgres because no HTTP route exposes it: the versions endpoint's
+// page_count / textless_page_count are measured in-process at upload and stay
+// correct even when every background extraction fails. That is how the bug
+// #799 fixed went unnoticed: the parser child's env allowlist dropped
+// ELECTRON_RUN_AS_NODE, so in the packaged app the child relaunched Mike
+// instead of parsing, and this suite stayed green because it only checked the
+// stored bytes.
 //
 // Two launch modes:
 //   node e2e/local.e2e.mjs                  # packaged Mike.app (dist:local)
@@ -19,11 +29,16 @@
 // src/local/upgrade.test.js against the same runner.
 
 import { chromium } from "playwright-core";
+import pg from "pg";
 import { spawn } from "node:child_process";
 import { mkdirSync, rmSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  FILE_ACCESS_CONTINUE,
+  FILE_ACCESS_HEADING,
+  LAUNCH_ARGS,
+  OPEN_AT_LOGIN,
   completeOnboardingIfRequired,
   dismissFirstRunOverlay,
   packagedAppBinary,
@@ -42,8 +57,12 @@ const DOWNLOAD_DIR = path.join(ARTIFACTS, "local-downloads");
 const CAPTURE_FILE = path.join(ARTIFACTS, "local-external-urls.txt");
 const USER_DATA_DIR = path.join(ARTIFACTS, "local-userdata");
 const DOWNLOAD_LOG = path.join(ARTIFACTS, "local-download-log.jsonl");
+const LOGIN_ITEM = path.join(ARTIFACTS, "local-login-item.json");
 const PDF_FIXTURE = path.join(here, "..", "..", "e2e", "fixtures", "test.pdf");
 const CDP_PORT = 9224;
+// desktop/src/local/config.js PORTS.postgres; secrets.json holds its password.
+const LOCAL_PG_PORT = 42810;
+const EXTRACTION_TIMEOUT_MS = 120_000;
 const RUN_ID = Date.now().toString(36);
 const EMAIL = `local-e2e-${RUN_ID}@example.com`;
 const PASSWORD = `E2e!${RUN_ID}aA1`;
@@ -54,6 +73,7 @@ const DOC_NAME = `${DOC_BASE}.pdf`;
 // Fresh first-run every time.
 rmSync(USER_DATA_DIR, { recursive: true, force: true });
 rmSync(DOWNLOAD_LOG, { force: true });
+rmSync(LOGIN_ITEM, { force: true });
 mkdirSync(ARTIFACTS, { recursive: true });
 mkdirSync(DOWNLOAD_DIR, { recursive: true });
 
@@ -89,6 +109,58 @@ async function waitForCdp(timeoutMs = 30_000) {
   throw new Error("CDP endpoint never came up — did the app launch?");
 }
 
+// One row for the uploaded document's active version: its text row (written
+// only by the extraction job) and the latest extraction job, for diagnostics.
+const EXTRACTION_SQL = `
+  select d.id as document_id, v.id as version_id, v.page_count,
+         t.status, t.textless_page_count, t.error_code, left(t.text_content, 200) as text_head,
+         j.status as job_status, j.attempts as job_attempts, j.last_error as job_error
+  from public.documents d
+  join public.document_versions v on v.id = d.current_version_id
+  left join public.document_version_texts t
+    on t.version_id = v.id and t.source_revision = v.text_revision and t.extractor_version = 1
+  left join lateral (
+    select status, attempts, last_error from public.db_jobs
+    where kind = 'document.extract_text' and payload->>'versionId' = v.id::text
+    order by created_at desc limit 1
+  ) j on true
+  where v.filename = $1
+  order by d.created_at desc limit 1`;
+
+const describeExtraction = (row) =>
+  row
+    ? `text status=${row.status ?? "none"}, error_code=${row.error_code ?? "none"}, ` +
+      `job=${row.job_status ?? "none"} after ${row.job_attempts ?? 0} attempt(s), last_error=${row.job_error ?? "none"}`
+    : "no document row with that filename";
+
+async function waitForExtraction(filename) {
+  const { dbPassword } = JSON.parse(
+    readFileSync(path.join(USER_DATA_DIR, "local", "secrets.json"), "utf8"),
+  );
+  const client = new pg.Client({
+    host: "127.0.0.1",
+    port: LOCAL_PG_PORT,
+    user: "postgres",
+    password: dbPassword,
+    database: "postgres",
+  });
+  await client.connect();
+  try {
+    const deadline = Date.now() + EXTRACTION_TIMEOUT_MS;
+    let last = null;
+    while (Date.now() < deadline) {
+      last = (await client.query(EXTRACTION_SQL, [filename])).rows[0] ?? null;
+      if (last?.status === "ready") return { ok: true, last };
+      // The job gave up for good: waiting longer cannot change the outcome.
+      if (last?.job_status === "failed") break;
+      await sleep(2_000);
+    }
+    return { ok: false, last };
+  } finally {
+    await client.end();
+  }
+}
+
 const shot = async (page, name) => {
   await page.screenshot({ path: path.join(ARTIFACTS, `${name}.png`) });
   console.log(`  📸 ${name}`);
@@ -98,6 +170,7 @@ const args = [
   ...(DEV ? ["."] : []),
   `--remote-debugging-port=${CDP_PORT}`,
   "--local",
+  ...LAUNCH_ARGS,
 ];
 const launchApp = () =>
   spawn(APP_BINARY, args, {
@@ -107,6 +180,8 @@ const launchApp = () =>
     env: {
       ...process.env,
       MIKE_DOWNLOAD_DIR: DOWNLOAD_DIR,
+      // The login item stub: never the real one on the test machine.
+      MIKE_E2E_LOGIN_ITEM: LOGIN_ITEM,
       MIKE_E2E_CAPTURE_EXTERNAL: CAPTURE_FILE,
       MIKE_E2E_DOWNLOAD_LOG: DOWNLOAD_LOG,
       MIKE_USER_DATA_DIR: USER_DATA_DIR,
@@ -142,14 +217,26 @@ let app = launchApp();
 try {
   let { browser, page } = await connectApp();
 
-  // 1. First-run boot: the window shows the local-boot progress page while
-  //    the supervisor initdbs and starts six services, then lands on the
-  //    LOCAL frontend's /login. Generous timeout — this is a cold initdb.
+  // 1. First-run boot: the set-up screen opens first and the stack boots
+  //    behind it. It proposes MIKE_DOWNLOAD_DIR as the folder for saved
+  //    files; Continue records it and goes on to the local-boot progress page
+  //    while the supervisor initdbs and starts six services, then lands on
+  //    the LOCAL frontend's /login. Generous timeout — this is a cold initdb.
+  await page.getByRole("heading", { name: FILE_ACCESS_HEADING }).waitFor({ timeout: 60_000 });
+  await shot(page, "local-00-file-access");
+  assert(await page.getByRole("checkbox", { name: OPEN_AT_LOGIN }).isChecked(), "open at login starts on");
+  assert((await page.locator("#save-folder").textContent()) === DOWNLOAD_DIR, "the screen proposes MIKE_DOWNLOAD_DIR");
+  await page.getByRole("button", { name: FILE_ACCESS_CONTINUE, exact: true }).click();
   await page.waitForURL((url) => url.href.startsWith(FRONTEND_URL), {
     timeout: 180_000,
   });
   await page.waitForURL(/\/login/, { timeout: 30_000 });
-  console.log("✓ local stack booted from scratch; app routed to /login");
+  const { saveFolder, openAtLogin } = JSON.parse(readFileSync(path.join(USER_DATA_DIR, "settings.json"), "utf8"));
+  assert(saveFolder?.path === DOWNLOAD_DIR, `expected the save folder ${DOWNLOAD_DIR}, got ${JSON.stringify(saveFolder)}`);
+  assert(openAtLogin?.choice === true, `expected open at login confirmed, got ${JSON.stringify(openAtLogin)}`);
+  const loginItem = JSON.parse(readFileSync(LOGIN_ITEM, "utf8"));
+  assert(loginItem.openAtLogin === true && loginItem.changes.length === 1, `expected one login item change to on, got ${JSON.stringify(loginItem)}`);
+  console.log("✓ local stack booted from scratch behind the set-up screen; app routed to /login");
   await shot(page, "local-01-login");
 
   // 2. Sign up — GoTrue autoconfirms, entirely offline. Because it
@@ -261,12 +348,36 @@ try {
     if (!entry) await sleep(400);
   }
   assert(entry, "download never completed via the shell handler");
+  assert(entry.via === "folder", `a download saves to the chosen folder without a dialog, got via=${entry.via}`);
+  assert(path.dirname(entry.savePath) === DOWNLOAD_DIR, `expected the download in ${DOWNLOAD_DIR}, got ${entry.savePath}`);
   assert(
     entry.url.includes("/download/signed/"),
     `expected a blob-token signed URL, got: ${entry.url}`,
   );
   console.log(`✓ downloaded back via blob-token URL: ${path.basename(entry.savePath)}`);
   await shot(page, "local-04-download");
+
+  // 5b. Text extraction: the upload queued a document.extract_text job, which
+  //     the backend runs in an isolated parser child (backend/src/lib/
+  //     extraction/isolated.ts). Only that child writes document_version_texts
+  //     (publish_document_text sets status 'ready' + textless_page_count), so a
+  //     ready row proves the child started in Node mode and parsed the PDF.
+  //     Generous budget: the first extraction cold-starts the parser.
+  const extraction = await waitForExtraction(DOC_NAME);
+  await shot(page, "local-04b-extracted");
+  assert(
+    extraction.ok,
+    `text extraction never completed for document ${extraction.last?.document_id ?? "(not found)"} ` +
+      `(last seen: ${describeExtraction(extraction.last)}): in the packaged app this usually means ` +
+      "the isolated parser child did not start in Node mode (see #799)",
+  );
+  const { last: extracted } = extraction;
+  assert(extracted.textless_page_count === 0,
+    `test.pdf has a text layer on every page, got textless_page_count=${extracted.textless_page_count}`);
+  assert(extracted.page_count >= 1, `expected page_count >= 1, got ${extracted.page_count}`);
+  assert(/Test PDF Document/.test(extracted.text_head ?? ""),
+    `extracted text does not contain the fixture's heading: ${JSON.stringify(extracted.text_head)}`);
+  console.log(`✓ background extraction produced text in the parser child (document ${extracted.document_id}, ${extracted.page_count} page[s], 0 textless)`);
 
   // 6. Guest mode: from a signed-out /login, "Continue as guest" must land
   //    in the product with zero typing. Run it twice — the first click hits

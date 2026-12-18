@@ -20,7 +20,7 @@ nested feature directories, `modules/<domain>/__tests__/`, and
 `src/__tests__/integration/`. `src/__tests__/architecture.test.ts` enforces
 the module layering described in `docs/backend-architecture.md`.
 Read a couple of the existing suites first (`lib/__tests__/access.test.ts`,
-`modules/user/__tests__/user.dataCleanup.test.ts`) and match their
+`application/accounts/__tests__/dataCleanup.test.ts`) and match their
 conventions: plain in-memory Supabase query mocks for unit tests, no real
 network, one `describe` block per function or concern, and assertions on
 current behavior. Tests that
@@ -32,7 +32,7 @@ Per-area statement coverage from `npm run test:coverage`:
 
 | Lib area                                                                                | % statements |               Tested?               |
 | --------------------------------------------------------------------------------------- | -----------: | :---------------------------------: |
-| `modules/user/user.dataCleanup.ts`, `lib/manifestSigning.ts`, `lib/supabase.ts`         |          100 |                  ✓                  |
+| `application/accounts/dataCleanup.ts`, `lib/manifestSigning.ts`, `lib/supabase.ts`         |          100 |                  ✓                  |
 | `lib/llm/models.ts`                                                                     |           96 |                  ✓                  |
 | `modules/chat/engine/types.ts`                                                          |           95 |                  ✓                  |
 | `lib/documentVersions.ts`                                                               |           98 |                  ✓                  |
@@ -42,9 +42,9 @@ Per-area statement coverage from `npm run test:coverage`:
 | `lib/downloadTokens.ts`                                                                 |           87 |                  ✓                  |
 | `lib/access.ts`                                                                         |           76 |                  ✓                  |
 | `lib/storage.ts`, `lib/upload.ts`                                                       |           58 |               partial               |
-| `lib/workflowCatalog.ts`                                                                |           69 |               partial               |
-| `lib/workflowCatalogSource.ts`, `lib/workflowCatalogSync.ts`                            |        74–96 |                  ✓                  |
-| `modules/user/user.dataExport.ts`                                                       |           43 |               partial               |
+| `lib/skillCatalog.ts`                                                                   |           69 |               partial               |
+| `lib/skillCatalogSource.ts`, `lib/skillCatalogSync.ts`                                  |        74–96 |                  ✓                  |
+| `application/exports/buildJsonExport.ts`                                                       |           43 |               partial               |
 | `modules/chat/engine/contextBuilders.ts`, `modules/chat/engine/tools/toolDispatcher.ts` |        37–38 |               partial               |
 | `lib/userApiKeys.ts`                                                                    |           13 | partial — provider/env helpers only |
 | `modules/chat/engine/tools/documentOps.ts`                                              |           10 |               partial               |
@@ -85,7 +85,7 @@ Size is a rough guess: S ≈ an hour, M ≈ an afternoon.
       load/store paths with a mocked Supabase client. (M)
 - [ ] `lib/storage.ts` (rest) — S3 upload/download/list/delete wrappers with a
       mocked AWS SDK client. (M)
-- [ ] `modules/user/user.dataExport.ts` — export assembly: given seeded mock tables,
+- [ ] `application/exports/buildJsonExport.ts` — export assembly: given seeded mock tables,
       assert the export contains the user's data and nobody else's. (M)
 - [ ] `lib/spreadsheet.ts` — parse a small in-memory xlsx fixture; assert sheet
       and cell extraction, including empty/edge cells. (M)
@@ -96,8 +96,8 @@ Size is a rough guess: S ≈ an hour, M ≈ an afternoon.
       integrity. (M)
 - [ ] `lib/courtlistener.ts` — API client with mocked fetch: query building,
       pagination, and error paths. Legal-research correctness. (M)
-- [x] `lib/workflowCatalogSource.ts`, `lib/workflowCatalogSync.ts` — validate
-      downloaded workflow definitions, temporary-file cleanup, asset uploads,
+- [x] `lib/skillCatalogSource.ts`, `lib/skillCatalogSync.ts` — validate
+      downloaded skill definitions, temporary-file cleanup, asset uploads,
       and the transactional import payload. (M)
 - [ ] `lib/llm/aiSdk.ts` + `lib/llm/providers.ts` — provider-neutral tool plumbing
       and provider selection with mocked provider modules. (M)

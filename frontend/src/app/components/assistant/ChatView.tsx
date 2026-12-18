@@ -32,18 +32,23 @@ import { ChatInput } from "./ChatInput";
 import { InitialView } from "./InitialView";
 import { QuickActionsModal } from "./QuickActionsModal";
 import { useQuickActions } from "@/app/hooks/useQuickActions";
-import { resolveDocumentViewType } from "@/app/lib/documentViewType";
+import { resolvePanelDocumentType } from "@/app/lib/documentViewType";
 import type { ChatInputHandle } from "./ChatInput";
 import { ChatInputPrompt } from "./ChatInputPrompt";
-import { ResponseSelectionMenuUI } from "@/shared/ui/ResponseSelectionMenuUI";
-import type { MessageExcerpt } from "@/shared/lib/messageExcerpts";
+import {
+    ResponseSelectionMenuUI,
+    HeaderButtonUI,
+    HeaderButtonsUI,
+    headerButtonClassName,
+} from "@mike/ui";
+import type { MessageExcerpt } from "@mike/client";
 import { assistantSidePanelTabId } from "./AssistantSidePanel";
 import { AssistantDocumentPanelHost } from "./AssistantDocumentPanelHost";
 import {
     useAssistantDocumentPanel,
     type AssistantDocumentPanel,
 } from "./useAssistantDocumentPanel";
-import { AssistantWorkflowModal } from "./AssistantWorkflowModal";
+import { AssistantSkillModal } from "./AssistantSkillModal";
 import { ChatAccessModal } from "./ChatAccessModal";
 import { LeaveChatPopup } from "./LeaveChatPopup";
 import type {
@@ -51,6 +56,7 @@ import type {
     Chat,
     Citation,
     EditAnnotation,
+    EditTarget,
     Document,
     Message,
 } from "../shared/types";
@@ -65,11 +71,6 @@ import { DocumentWorkspaceScope } from "@/app/contexts/WorkspaceContext";
 import { useItemWorkspace } from "@/app/hooks/useItemWorkspace";
 import { resolvePanelDocumentVersionResult } from "./panelDocumentVersion";
 import { LIQUID_GLASS_TRANSLUCENT_ACTION_CLASS } from "@/app/components/ui/liquid-surface";
-import {
-    HeaderButtonUI,
-    HeaderButtonsUI,
-    headerButtonClassName,
-} from "@/shared/ui/HeaderButtonsUI";
 import {
     HeaderActionsMenu,
     type HeaderActionsMenuItem,
@@ -264,7 +265,7 @@ export function AssistantChatColumn({
                 : null,
         [rejectedApiKey],
     );
-    const [workflowModalOpen, setWorkflowModalOpen] = useState(false);
+    const [skillModalOpen, setSkillModalOpen] = useState(false);
     const [shareOpen, setShareOpen] = useState(false);
     const [quickActionsModalOpen, setQuickActionsModalOpen] = useState(false);
     // A new chat shows the quick actions; a started one only edits them.
@@ -288,7 +289,7 @@ export function AssistantChatColumn({
         title: string;
         message: string;
     } | null>(null);
-    const [workflowModalInitialId, setWorkflowModalInitialId] = useState<
+    const [skillModalInitialId, setSkillModalInitialId] = useState<
         string | undefined
     >();
     const { mobileActionsContainer } = usePageChrome();
@@ -379,7 +380,11 @@ export function AssistantChatColumn({
      * AssistantMessage when the user clicks a numbered citation pill.
      */
     const openCitation = useCallback(
-        async (citation: Citation, options?: { showQuotes?: boolean }) => {
+        async (
+            citation: Citation,
+            siblings: Citation[],
+            options?: { showQuotes?: boolean },
+        ) => {
             const showQuotes = options?.showQuotes ?? true;
             const resolution = await resolvePanelDocumentVersionResult(
                 panelDocumentFromCitation(citation, showQuotes),
@@ -402,9 +407,11 @@ export function AssistantChatColumn({
                 id: assistantSidePanelTabId(document),
                 document,
                 citation,
+                siblings,
+                paneId,
             });
         },
-        [reportUnresolvedDocument, upsertTab],
+        [reportUnresolvedDocument, upsertTab, paneId],
     );
 
     const openCase = useCallback(
@@ -425,13 +432,16 @@ export function AssistantChatColumn({
      * AssistantMessage when the user clicks an EditCard's View button.
      */
     const openEditor = useCallback(
-        async (ann: EditAnnotation, filename: string, changeNumber?: number) => {
+        async (
+            ann: EditAnnotation,
+            filename: string,
+            siblings: EditTarget[],
+        ) => {
             const resolution = await resolvePanelDocumentVersionResult({
                 document_id: ann.document_id,
                 title: filename,
                 type: panelDocumentType(filename),
                 metadata: [],
-                quotes: [],
                 version_id: ann.version_id ?? null,
                 version_number: ann.version_number ?? null,
             });
@@ -445,10 +455,11 @@ export function AssistantChatColumn({
                 id: assistantSidePanelTabId(document),
                 document,
                 edit: ann,
-                changeNumber,
+                siblings,
+                paneId,
             });
         },
-        [reportUnresolvedDocument, upsertTab],
+        [reportUnresolvedDocument, upsertTab, paneId],
     );
 
     /**
@@ -471,13 +482,12 @@ export function AssistantChatColumn({
                 document_id: args.documentId,
                 title: args.filename,
                 type: args.fileType
-                    ? resolveDocumentViewType({
+                    ? resolvePanelDocumentType({
                           filename: args.filename,
                           fileType: args.fileType,
                       })
                     : panelDocumentType(args.filename),
                 metadata: [],
-                quotes: [],
                 version_id: args.versionId,
                 version_number: args.versionNumber,
             });
@@ -934,9 +944,13 @@ export function AssistantChatColumn({
 
     const renderHeaderActionSlots = () => (
         <>
+            {/* 12px from the top and the right. The window's top is where
+                the sidebar starts 12px down too, so this 38px group (its
+                28px buttons, 4px of padding and a 1px border) has its
+                middle on the line of the sidebar's toggle. */}
             <div
                 data-slot="chat-header-actions"
-                className="pointer-events-none absolute right-4 top-4.5 z-30 hidden md:block md:right-8"
+                className="pointer-events-none absolute right-3 top-3 z-30 hidden md:block"
             >
                 {renderChatHeaderActions()}
             </div>
@@ -969,7 +983,7 @@ export function AssistantChatColumn({
         onIncomingExcerptAdded?.();
     }, [incomingExcerpt, canWrite, chatLoading, onIncomingExcerptAdded]);
 
-    // "Use in assistant" on a playbook opens a new chat with `?playbook=`:
+    // "Run in assistant" on a playbook opens a new chat with `?playbook=`:
     // attach it to the composer once, then drop it from the URL.
     const linkedPlaybookHandled = useRef(false);
     useEffect(() => {
@@ -998,12 +1012,20 @@ export function AssistantChatColumn({
     }, [paneId, canWrite, chatLoading]);
 
     // The panel keeps what it is handed, so hand it a stable way to reach
-    // the latest handler: registering on every new handler would re-render
+    // the latest handlers: registering on every new handler would re-render
     // the panel, and with it this column, without end.
-    const openAttachedDocumentRef = useRef(handleAttachedDocumentClick);
+    const openFromPanelRef = useRef({
+        document: handleAttachedDocumentClick,
+        citation: openCitation,
+        edit: openEditor,
+    });
     useEffect(() => {
-        openAttachedDocumentRef.current = handleAttachedDocumentClick;
-    }, [handleAttachedDocumentClick]);
+        openFromPanelRef.current = {
+            document: handleAttachedDocumentClick,
+            citation: openCitation,
+            edit: openEditor,
+        };
+    }, [handleAttachedDocumentClick, openCitation, openEditor]);
     useEffect(
         () =>
             registerPane(paneId, {
@@ -1012,10 +1034,21 @@ export function AssistantChatColumn({
                 addDocument: (document) =>
                     chatInputRef.current?.addDoc(document),
                 openDocument: (document) =>
-                    openAttachedDocumentRef.current(document),
+                    openFromPanelRef.current.document(document),
+                openCitation: (citation, siblings) =>
+                    void openFromPanelRef.current.citation(citation, siblings),
+                openEdit: ({ edit, filename }, siblings) =>
+                    void openFromPanelRef.current.edit(
+                        edit,
+                        filename,
+                        siblings,
+                    ),
             }),
         [registerPane, paneId, canWrite, chatLoading],
     );
+
+    const isDocReloading = useCallback((id: string) => reloadingDocIds.has(id), [reloadingDocIds]);
+    const isEditReloading = useCallback((id: string) => reloadingEditIds.has(id), [reloadingEditIds]);
 
     return (
         <DocumentWorkspaceScope orgId={attachmentOrgId}>
@@ -1119,13 +1152,13 @@ export function AssistantChatColumn({
                                                     <UserMessage
                                                         content={msg.content ?? ""}
                                                         files={msg.files}
-                                                        workflow={msg.workflow}
+                                                        skill={msg.skill}
                                                         playbook={msg.playbook}
-                                                        onWorkflowClick={(wf) => {
-                                                            setWorkflowModalInitialId(
-                                                                wf.id,
+                                                        onSkillClick={(clicked) => {
+                                                            setSkillModalInitialId(
+                                                                clicked.id,
                                                             );
-                                                            setWorkflowModalOpen(true);
+                                                            setSkillModalOpen(true);
                                                         }}
                                                         onFileClick={(file) => {
                                                             if (!file.document_id)
@@ -1162,17 +1195,14 @@ export function AssistantChatColumn({
                                                                 : undefined
                                                         }
                                                         citations={msg.citations}
-                                                        citationStatus={
-                                                            msg.citationStatus
-                                                        }
                                                         activeCitation={
                                                             activeCitation
                                                         }
-                                                        onCitationClick={(citation) => {
+                                                        onCitationClick={(citation, siblings) => {
                                                             if (activeCitation === citation && activeTab) {
                                                                 handleCloseAnnotation(activeTab.id);
                                                             } else {
-                                                                void openCitation(citation);
+                                                                void openCitation(citation, siblings);
                                                             }
                                                         }}
                                                         onOpenCitationSource={(
@@ -1180,6 +1210,7 @@ export function AssistantChatColumn({
                                                         ) =>
                                                             void openCitation(
                                                                 citation,
+                                                                [],
                                                                 {
                                                                     showQuotes: false,
                                                                 },
@@ -1193,11 +1224,11 @@ export function AssistantChatColumn({
                                                                 ? minHeight
                                                                 : "0px"
                                                         }
-                                                        onWorkflowClick={(id) => {
-                                                            setWorkflowModalInitialId(
+                                                        onSkillClick={(id) => {
+                                                            setSkillModalInitialId(
                                                                 id,
                                                             );
-                                                            setWorkflowModalOpen(true);
+                                                            setSkillModalOpen(true);
                                                         }}
                                                         onEditViewClick={openEditor}
                                                         onOpenDocument={openDocument}
@@ -1208,12 +1239,8 @@ export function AssistantChatColumn({
                                                             handleEditResolved
                                                         }
                                                         onEditError={handleEditError}
-                                                        isDocReloading={(docId) =>
-                                                            reloadingDocIds.has(docId)
-                                                        }
-                                                        isEditReloading={(editId) =>
-                                                            reloadingEditIds.has(editId)
-                                                        }
+                                                        isDocReloading={isDocReloading}
+                                                        isEditReloading={isEditReloading}
                                                         resolvedEditStatuses={
                                                             resolvedEditStatuses
                                                         }
@@ -1313,11 +1340,11 @@ export function AssistantChatColumn({
                 }
             />
 
-            <AssistantWorkflowModal
-                open={workflowModalOpen}
-                onClose={() => setWorkflowModalOpen(false)}
-                onSelect={() => setWorkflowModalOpen(false)}
-                initialWorkflowId={workflowModalInitialId}
+            <AssistantSkillModal
+                open={skillModalOpen}
+                onClose={() => setSkillModalOpen(false)}
+                onSelect={() => setSkillModalOpen(false)}
+                initialSkillId={skillModalInitialId}
             />
 
             {shareOpen && activeChat ? (

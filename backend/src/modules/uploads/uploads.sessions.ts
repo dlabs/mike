@@ -19,6 +19,7 @@
 import { AppError } from "../../lib/appError";
 import { mapWithConcurrency } from "../../lib/concurrency";
 import { markStage } from "../../lib/observability/sentry";
+import { reportSchemaOutOfDateOnce } from "../../lib/schemaOutOfDate";
 import {
   copyFile,
   deleteFile,
@@ -29,6 +30,7 @@ import {
   StorageOperationError,
 } from "../../lib/storage";
 import type { Db } from "../../lib/supabase";
+import { notifyUploadJobQueued } from "./uploads.wake";
 import {
   uploadSessionExpiresAt,
   UPLOAD_URL_TTL_SECONDS,
@@ -227,6 +229,9 @@ async function extendSessionExpiry(db: Db, sessionId: string): Promise<void> {
     target_session_id: sessionId,
   });
   if (error) {
+    // An install missing this RPC (MIKE-BACKEND-1H) would otherwise file one
+    // console event per uploaded file; the upload itself has succeeded.
+    if (reportSchemaOutOfDateOnce(error, { key: "uploads.extend_session_expiry" })) return;
     console.error("[upload-sessions] extending the session expiry failed", {
       sessionId,
       error,
@@ -249,6 +254,8 @@ async function queueFileProcessing(
   if (typeof data !== "string" || !data) {
     throw new Error("Upload processing job was not created");
   }
+  // An idle worker polls slowly; tell it there is work now.
+  notifyUploadJobQueued();
   return data;
 }
 

@@ -16,8 +16,15 @@ const service = vi.hoisted(() => ({
     renewGeneration: vi.fn(),
     validateSelectedModel: vi.fn(),
 }));
-vi.mock("../tabular.service", () => ({
-    ...service,
+vi.mock("../tabular.extractRow", () => ({
+    extractRowColumns: service.extractRowColumns,
+    finalizeCell: service.finalizeCell,
+}));
+vi.mock("../tabular.rows", () => ({ loadReviewRow: service.loadReviewRow }));
+vi.mock("../tabular.shared", () => ({
+    finishGenerationIfIdle: service.finishGenerationIfIdle,
+    renewGeneration: service.renewGeneration,
+    validateSelectedModel: service.validateSelectedModel,
     TABULAR_GENERATION_HEARTBEAT_MS: 1_000,
 }));
 vi.mock("../../chat/chat.service", () => ({
@@ -41,6 +48,7 @@ vi.mock("../../../lib/observability/sentry", async (importOriginal) => ({
     setOperation,
 }));
 
+import { ExtractionParseError } from "../../../lib/extraction/failure";
 import { AppError } from "../../../lib/appError";
 import { diagnosticErrorTags } from "../../../lib/observability/sentryPrivacy";
 import { runExtractionJob } from "../tabular.extraction";
@@ -62,6 +70,8 @@ const ROW = {
     source_document_ids: ["doc-1"],
 };
 
+const claimedCells = { data: [{ column_index: 0, generation_id: GENERATION_ID }], error: null };
+
 function reviewDb(spec: FakeDbSpec = {}) {
     return makeFakeDb({
         tables: {
@@ -69,7 +79,7 @@ function reviewDb(spec: FakeDbSpec = {}) {
                 data: { columns_config: [COLUMN], model: "m", org_id: null },
                 error: null,
             },
-            tabular_cells: { data: [], error: null },
+            tabular_cells: claimedCells,
             ...spec.tables,
         },
     });
@@ -115,6 +125,18 @@ describe("runExtractionJob", () => {
             { db: reviewDb().db, publish: vi.fn() },
         );
         expect(setOperation).toHaveBeenLastCalledWith("tabular.cell");
+    });
+
+    it("skips a late delivery after the failed submission revoked its claim", async () => {
+        const fake = reviewDb({
+            tables: { tabular_cells: { data: [{ column_index: 0, generation_id: "next-generation" }], error: null } },
+        });
+        await run(fake.db, GENERATION_ID);
+        expect(service.extractRowColumns).not.toHaveBeenCalled();
+        expect(service.validateSelectedModel).not.toHaveBeenCalled();
+        expect(service.finishGenerationIfIdle).toHaveBeenCalledWith(
+            fake.db, REVIEW_ID, GENERATION_ID, console, "[extraction-worker]",
+        );
     });
 
     it("throws an incomplete extraction under its kind with the provider's error as the cause", async () => {
@@ -224,7 +246,7 @@ describe("runExtractionJob", () => {
         const fake = reviewDb({
             tables: {
                 tabular_cells: [
-                    { data: [], error: null },
+                    claimedCells,
                     { data: null, error: refused },
                 ],
             },
@@ -245,4 +267,11 @@ describe("runExtractionJob", () => {
             expect.objectContaining({ error: reported }),
         );
     });
+});
+
+it("returns a deterministic source rejection to the worker without wrapping it as missing model output", async () => {
+    const error = new ExtractionParseError("extraction.parse_failed", "unreadable docx");
+    service.extractRowColumns.mockResolvedValue({ processed: [COLUMN], received: new Set(), missing: [0], error });
+    await expect(run(reviewDb().db)).rejects.toBe(error);
+    expect(reportError).not.toHaveBeenCalled();
 });

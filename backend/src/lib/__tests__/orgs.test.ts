@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ownerlessRpcResult } from "../../__tests__/helpers/ownerlessRpc";
 import { handoverRpcResult } from "../../__tests__/helpers/handoverRpc";
+import { tableDb } from "../../__tests__/helpers/tableDb";
 import {
     acceptInvitation,
     cancelInvitation,
@@ -34,7 +35,7 @@ function makeDb(initial: Record<string, Row[]>) {
 
     function query(table: string) {
         const filters: (
-            | { type: "eq" | "is"; col: string; val: unknown }
+            | { type: "eq" | "is" | "gt"; col: string; val: unknown }
             | { type: "in"; col: string; vals: unknown[] }
         )[] = [];
         let op: "select" | "insert" | "update" | "delete" = "select";
@@ -49,7 +50,9 @@ function makeDb(initial: Record<string, Row[]>) {
                 filters.every((f) =>
                     f.type === "in"
                         ? f.vals.includes(r[f.col])
-                        : f.type === "is"
+                        : f.type === "gt"
+                          ? String(r[f.col]) > String(f.val)
+                          : f.type === "is"
                           ? (r[f.col] ?? null) === f.val
                           : r[f.col] === f.val,
                 ),
@@ -104,6 +107,10 @@ function makeDb(initial: Record<string, Row[]>) {
             },
             in: (col: string, vals: unknown[]) => {
                 filters.push({ type: "in", col, vals });
+                return builder;
+            },
+            gt: (col: string, val: unknown) => {
+                filters.push({ type: "gt", col, val });
                 return builder;
             },
             order: (col: string, opts?: { ascending?: boolean }) => {
@@ -398,19 +405,19 @@ describe("orgs.service roles", () => {
 });
 
 describe("organization resources", () => {
-    it("queries workflow columns that exist in the workflows schema", async () => {
+    it("queries skill columns that exist in the skills schema", async () => {
         const db = makeDb({
             org_members: [
                 { org_id: "o1", user_id: "member1", role: "member" },
             ],
             projects: [],
-            workflows: [
+            skills: [
                 {
-                    id: "workflow1",
+                    id: "skill1",
                     user_id: "member1",
                     org_id: "o1",
                     visibility: "organization",
-                    title: "Disclosure workflow",
+                    title: "Disclosure skill",
                     type: "tabular",
                     practice: "Corporate",
                     created_at: "2026-09-01T00:00:00Z",
@@ -422,18 +429,19 @@ describe("organization resources", () => {
             listOrgResources(db, { userId: "member1", orgId: "o1" }),
         ).resolves.toMatchObject({
             ok: true,
-            workflows: [{ id: "workflow1" }],
+            skills: [{ id: "skill1" }],
         });
-        expect(db._selects.workflows).toEqual([
+        // Every page asks for the same columns.
+        expect([...new Set(db._selects.skills)]).toEqual([
             "id, user_id, org_id, visibility, title, type, practice, created_at",
         ]);
     });
 
     // A `deny` override is the ethical wall. The columns this endpoint serves
-    // — a project's name and cm_number, a workflow's title — are exactly what
+    // — a project's name and cm_number, a skill's title — are exactly what
     // a wall exists to withhold, so listing the row and letting the link 404
     // would leak the thing the override was bought to hide.
-    it("hides denied projects and workflows from the member who is denied", async () => {
+    it("hides denied projects and skills from the member who is denied", async () => {
         const db = makeDb({
             org_members: [
                 { org_id: "o1", user_id: "member1", role: "member" },
@@ -443,15 +451,15 @@ describe("organization resources", () => {
                 { id: "walled", user_id: "member2", org_id: "o1", visibility: "organization", name: "Project Nimbus", cm_number: "1234-5678" },
                 { id: "open", user_id: "member2", org_id: "o1", visibility: "organization", name: "Shared matter" },
             ],
-            workflows: [
+            skills: [
                 { id: "walled-wf", user_id: "member2", org_id: "o1", visibility: "organization", title: "Nimbus diligence" },
                 { id: "open-wf", user_id: "member2", org_id: "o1", visibility: "organization", title: "Standard diligence" },
             ],
             project_org_access_overrides: [
                 { project_id: "walled", org_id: "o1", user_id: "member1", role: "deny" },
             ],
-            workflow_org_access_overrides: [
-                { workflow_id: "walled-wf", org_id: "o1", user_id: "member1", role: "deny" },
+            skill_org_access_overrides: [
+                { skill_id: "walled-wf", org_id: "o1", user_id: "member1", role: "deny" },
             ],
         });
 
@@ -462,7 +470,7 @@ describe("organization resources", () => {
         expect(denied).toMatchObject({ ok: true });
         if (!denied.ok) return;
         expect(denied.projects).toEqual([expect.objectContaining({ id: "open" })]);
-        expect(denied.workflows).toEqual([
+        expect(denied.skills).toEqual([
             expect.objectContaining({ id: "open-wf" }),
         ]);
         // The name and matter number must not travel either.
@@ -477,7 +485,7 @@ describe("organization resources", () => {
         expect(other).toMatchObject({ ok: true });
         if (!other.ok) return;
         expect(other.projects).toHaveLength(2);
-        expect(other.workflows).toHaveLength(2);
+        expect(other.skills).toHaveLength(2);
     });
 
     // Mirrors project_access_role: a denial cannot bind an organization
@@ -494,13 +502,13 @@ describe("organization resources", () => {
             projects: [
                 { id: "p1", user_id: "creator1", org_id: "o1", visibility: "organization", name: "Matter" },
             ],
-            workflows: [],
+            skills: [],
             project_org_access_overrides: [
                 { project_id: "p1", org_id: "o1", user_id: "owner1", role: "deny" },
                 { project_id: "p1", org_id: "o1", user_id: "orgadmin1", role: "deny" },
                 { project_id: "p1", org_id: "o1", user_id: "creator1", role: "deny" },
             ],
-            workflow_org_access_overrides: [],
+            skill_org_access_overrides: [],
         });
 
         for (const userId of ["owner1", "creator1"]) {
@@ -521,7 +529,7 @@ describe("organization resources", () => {
     // Private by default: being in the organization is not, on its own, a
     // reason to see a matter. The name and matter number of a private project
     // are what privacy withholds, so the row must not travel at all.
-    it("lists a private project or workflow only for its creator and the members it was shared with", async () => {
+    it("lists a private project or skill only for its creator and the members it was shared with", async () => {
         const db = makeDb({
             org_members: [
                 { org_id: "o1", user_id: "owner1", role: "owner" },
@@ -533,14 +541,14 @@ describe("organization resources", () => {
             projects: [
                 { id: "secret", user_id: "creator1", org_id: "o1", visibility: "private", name: "Project Nimbus", cm_number: "1234-5678" },
             ],
-            workflows: [
+            skills: [
                 { id: "secret-wf", user_id: "creator1", org_id: "o1", visibility: "private", title: "Nimbus diligence" },
             ],
             project_org_access_overrides: [
                 { project_id: "secret", org_id: "o1", user_id: "shared1", role: "viewer" },
             ],
-            workflow_org_access_overrides: [
-                { workflow_id: "secret-wf", org_id: "o1", user_id: "shared1", role: "editor" },
+            skill_org_access_overrides: [
+                { skill_id: "secret-wf", org_id: "o1", user_id: "shared1", role: "editor" },
             ],
         });
 
@@ -549,13 +557,13 @@ describe("organization resources", () => {
             expect(result).toMatchObject({
                 ok: true,
                 projects: [expect.objectContaining({ id: "secret" })],
-                workflows: [expect.objectContaining({ id: "secret-wf" })],
+                skills: [expect.objectContaining({ id: "secret-wf" })],
             });
         }
         // Owning or running the organization is not a reason to see it.
         for (const userId of ["owner1", "orgadmin1", "member1"]) {
             const result = await listOrgResources(db, { userId, orgId: "o1" });
-            expect(result).toEqual({ ok: true, projects: [], workflows: [] });
+            expect(result).toEqual({ ok: true, projects: [], skills: [] });
             expect(JSON.stringify(result)).not.toContain("Nimbus");
         }
     });
@@ -573,28 +581,28 @@ describe("organization resources", () => {
                 // Still has an Owner among the members.
                 { id: "kept", user_id: "departed", org_id: "o1", visibility: "private", name: "Handed over" },
             ],
-            workflows: [
+            skills: [
                 { id: "orphan-wf", user_id: "departed", org_id: "o1", visibility: "private", title: "Left behind" },
             ],
             project_org_access_overrides: [
                 { project_id: "orphan", org_id: "o1", user_id: "shared1", role: "viewer" },
                 { project_id: "kept", org_id: "o1", user_id: "shared1", role: "owner" },
             ],
-            workflow_org_access_overrides: [],
+            skill_org_access_overrides: [],
         });
 
         const owner = await listOrgResources(db, { userId: "owner1", orgId: "o1" });
         expect(owner).toMatchObject({
             ok: true,
             projects: [expect.objectContaining({ id: "orphan" })],
-            workflows: [expect.objectContaining({ id: "orphan-wf" })],
+            skills: [expect.objectContaining({ id: "orphan-wf" })],
         });
         if (owner.ok) expect(owner.projects).toHaveLength(1);
 
         // An admin gains nothing from the departure.
         await expect(
             listOrgResources(db, { userId: "orgadmin1", orgId: "o1" }),
-        ).resolves.toEqual({ ok: true, projects: [], workflows: [] });
+        ).resolves.toEqual({ ok: true, projects: [], skills: [] });
     });
 
     it("treats a row with no visibility as private", async () => {
@@ -603,11 +611,11 @@ describe("organization resources", () => {
         const db = makeDb({
             org_members: [{ org_id: "o1", user_id: "member1", role: "member" }],
             projects: [{ id: "p1", user_id: "someone", org_id: "o1", name: "Matter" }],
-            workflows: [],
+            skills: [],
         });
         await expect(
             listOrgResources(db, { userId: "member1", orgId: "o1" }),
-        ).resolves.toEqual({ ok: true, projects: [], workflows: [] });
+        ).resolves.toEqual({ ok: true, projects: [], skills: [] });
     });
 
     it("scopes the denial lookup to the caller, not to the whole org", async () => {
@@ -619,12 +627,12 @@ describe("organization resources", () => {
             projects: [
                 { id: "p1", user_id: "someone", org_id: "o1", visibility: "organization", name: "Matter" },
             ],
-            workflows: [],
+            skills: [],
             // member2 is walled off; member1 is not.
             project_org_access_overrides: [
                 { project_id: "p1", org_id: "o1", user_id: "member2", role: "deny" },
             ],
-            workflow_org_access_overrides: [],
+            skill_org_access_overrides: [],
         });
 
         const visible = await listOrgResources(db, {
@@ -749,7 +757,7 @@ describe("last-owner protection", () => {
 // What becomes of a member's work when they leave
 // ---------------------------------------------------------------------------
 //
-// Projects and workflows are the organization's lasting work: the
+// Projects and skills are the organization's lasting work: the
 // public ones a departing member alone owns are handed to a member named by whoever
 // is doing the removing — the admin, or the member themselves when leaving.
 // Standalone chats and reviews are private to their author and are deleted
@@ -760,7 +768,7 @@ describe("handing over a departing member's work", () => {
     //   p-private   a private project, sam's alone
     //   p-shared    a private project robin was made an Owner of
     //   p-public    a public project: the organization's owners own those
-    //   w-private   a private workflow, sam's alone
+    //   w-private   a private skill, sam's alone
     //   two standalone chats (robin owns one of them too) and a review
     const seed = () =>
         makeDb({
@@ -783,11 +791,11 @@ describe("handing over a departing member's work", () => {
             project_org_access_overrides: [
                 { project_id: "p-shared", org_id: "o1", user_id: "robin", role: "owner" },
             ],
-            workflows: [
-                { id: "w-private", org_id: "o1", user_id: "sam", title: "Private workflow", visibility: "private" },
-                { id: "w-public", org_id: "o1", user_id: "sam", title: "Public workflow", visibility: "organization" },
+            skills: [
+                { id: "w-private", org_id: "o1", user_id: "sam", title: "Private skill", visibility: "private" },
+                { id: "w-public", org_id: "o1", user_id: "sam", title: "Public skill", visibility: "organization" },
             ],
-            workflow_org_access_overrides: [],
+            skill_org_access_overrides: [],
             chats: [
                 { id: "c1", org_id: "o1", user_id: "sam", project_id: null },
                 { id: "c2", org_id: "o1", user_id: "sam", project_id: null },
@@ -801,13 +809,13 @@ describe("handing over a departing member's work", () => {
             ],
             tabular_review_access_grants: [],
             // Two of his own in the organization's library; the one in a
-            // project, the workflow's asset and a colleague's are not his
+            // project, the skill's asset and a colleague's are not his
             // to lose.
             documents: [
                 { id: "d1", org_id: "o1", user_id: "sam", project_id: null },
                 { id: "d2", org_id: "o1", user_id: "sam", project_id: null },
                 { id: "d3", org_id: "o1", user_id: "sam", project_id: "p-public" },
-                { id: "d4", org_id: "o1", user_id: "sam", project_id: null, workflow_id: "w-private" },
+                { id: "d4", org_id: "o1", user_id: "sam", project_id: null, skill_id: "w-private" },
                 { id: "d5", org_id: "o1", user_id: "robin", project_id: null },
             ],
         });
@@ -835,9 +843,9 @@ describe("handing over a departing member's work", () => {
             handover: {
                 // Only public titles are disclosed; private work is counted.
                 projects: [{ id: "p-public", title: "Public matter" }],
-                workflows: [{ id: "w-public", title: "Public workflow" }],
+                skills: [{ id: "w-public", title: "Public skill" }],
                 privateProjects: 1,
-                privateWorkflows: 1,
+                privateSkills: 1,
                 // Not the chat robin also owns, nor the one in a project.
                 chats: 1,
                 reviews: 1,
@@ -849,15 +857,41 @@ describe("handing over a departing member's work", () => {
         });
     });
 
+    it("retries a removal once when the departure fence deadlocks, then reports a retryable conflict", async () => {
+        const failing = (times: number) => {
+            const db = seed();
+            db._tables.projects = db._tables.projects.filter((row: Row) => row.visibility !== "organization");
+            db._tables.skills = db._tables.skills.filter((row: Row) => row.visibility !== "organization");
+            let left = times;
+            const rpc = db.rpc.bind(db);
+            const calls: string[] = [];
+            db.rpc = (name: string, args: unknown) => {
+                if (name === "remove_org_member") calls.push(name);
+                if (name === "remove_org_member" && left-- > 0)
+                    return Promise.resolve({ data: null, error: { code: "40P01", message: "deadlock detected" } });
+                return rpc(name, args);
+            };
+            return { db, calls };
+        };
+        const once = failing(1);
+        await expect(remove(once.db, "alex", "alex")).resolves.toEqual({ ok: true });
+        expect(once.calls).toHaveLength(2);
+        expect(isMember(once.db, "sam")).toBe(false);
+
+        const twice = failing(2);
+        await expect(remove(twice.db, "alex", "alex")).resolves.toMatchObject({ ok: false, kind: "conflict" });
+        expect(twice.calls).toHaveLength(2);
+    });
+
     it("needs no successor when only private work remains", async () => {
         const db = seed();
         db._tables.projects = db._tables.projects.filter((row: Row) => row.visibility !== "organization");
-        db._tables.workflows = db._tables.workflows.filter((row: Row) => row.visibility !== "organization");
+        db._tables.skills = db._tables.skills.filter((row: Row) => row.visibility !== "organization");
         await expect(remove(db, "alex", "alex")).resolves.toEqual({ ok: true });
         expect(db._tables.project_org_access_overrides).not.toEqual(
             expect.arrayContaining([expect.objectContaining({ user_id: "alex" })]),
         );
-        expect(db._tables.workflow_org_access_overrides).toEqual([]);
+        expect(db._tables.skill_org_access_overrides).toEqual([]);
     });
 
     it("counts a shared private item once when all its owners are selected", async () => {
@@ -865,7 +899,7 @@ describe("handing over a departing member's work", () => {
         await expect(getMemberHandover(db, {
             actorId: "alex", orgId: "o1", targetUserId: "sam", departingUserIds: ["sam", "robin"],
         })).resolves.toMatchObject({ ok: true, handover: {
-            privateProjects: 2, privateWorkflows: 1, chats: 2,
+            privateProjects: 2, privateSkills: 1, chats: 2,
         } });
     });
 
@@ -874,6 +908,19 @@ describe("handing over a departing member's work", () => {
         await expect(getMemberHandover(db, {
             actorId: "alex", orgId: "o1", targetUserId: "sam", departingUserIds: ["dana"],
         })).resolves.toMatchObject({ ok: false, kind: "owner_required" });
+    });
+
+    it("authorizes a bulk preview with one batched role read, not two lookups per person", async () => {
+        const db = seed();
+        const departing = Array.from({ length: 60 }, (_, i) => `member-${i}`);
+        db._tables.org_members.push(...departing.map((user_id) => ({ org_id: "o1", user_id, role: "member" })));
+        const tables: string[] = [];
+        const counting = { ...db, from: (table: string) => (tables.push(table), db.from(table)) };
+        await expect(getMemberHandover(counting, {
+            actorId: "alex", orgId: "o1", targetUserId: "sam", departingUserIds: departing,
+        })).resolves.toMatchObject({ ok: true });
+        // The actor once, then the 61 departing members in two batches.
+        expect(tables.filter((table) => table === "org_members").length).toBeLessThanOrEqual(3);
     });
 
     it("answers that question only to somebody who could remove them", async () => {
@@ -920,7 +967,7 @@ describe("handing over a departing member's work", () => {
         expect(isMember(db, "sam")).toBe(true);
     });
 
-    it("hands the member's own projects and workflows to the named successor, then removes them", async () => {
+    it("hands the member's own projects and skills to the named successor, then removes them", async () => {
         const db = seed();
         await expect(remove(db, "alex", "robin")).resolves.toEqual({ ok: true });
 
@@ -935,9 +982,9 @@ describe("handing over a departing member's work", () => {
                 }),
             ]),
         );
-        expect(db._tables.workflow_org_access_overrides).toEqual([
+        expect(db._tables.skill_org_access_overrides).toEqual([
             expect.objectContaining({
-                workflow_id: "w-public",
+                skill_id: "w-public",
                 user_id: "robin",
                 role: "owner",
             }),
@@ -960,9 +1007,9 @@ describe("handing over a departing member's work", () => {
                     target_user_id: "sam",
                     assigned_to: "robin",
                     assigned_projects: 1,
-                    assigned_workflows: 1,
+                    assigned_skills: 1,
                     archived_projects: 1,
-                    archived_workflows: 1,
+                    archived_skills: 1,
                     archived_chats: 1,
                     archived_reviews: 1,
                     archived_documents: 2,
@@ -1531,7 +1578,7 @@ function seedTiers() {
         documents: [],
         chats: [],
         tabular_reviews: [],
-        workflows: [],
+        skills: [],
     });
 }
 
@@ -1756,5 +1803,20 @@ describe("owner and admin tiers", () => {
             }),
         ).resolves.toMatchObject({ ok: true, role: "admin" });
         expect(roleOf(db, "orgadmin1")).toBe("admin");
+    });
+});
+
+describe("listOrgResources at scale", () => {
+    it("lists every visible project of an organization past max_rows", async () => {
+        const fake = tableDb({
+            org_members: [{ org_id: "org", user_id: "me", role: "member" }],
+            projects: Array.from({ length: 1200 }, (_, i) => ({
+                id: `p-${String(i).padStart(4, "0")}`, user_id: "someone", org_id: "org",
+                visibility: "organization", archived_at: null, created_at: `2026-01-01T00:${String(i % 60).padStart(2, "0")}:00Z`,
+            })),
+            skills: [], project_org_access_overrides: [], skill_org_access_overrides: [],
+        });
+        const result = await listOrgResources(fake.db, { userId: "me", orgId: "org" });
+        expect(result.ok && result.projects.length).toBe(1200);
     });
 });

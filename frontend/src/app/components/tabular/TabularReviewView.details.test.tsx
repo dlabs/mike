@@ -8,7 +8,7 @@ import {
 } from "@/app/lib/mikeApi";
 import type { TabularReview } from "@/app/components/shared/types";
 import { TRView } from "./TabularReviewView";
-import { ToastViewportUI } from "@/shared/ui/ToastUI";
+import { ToastViewportUI } from "@mike/ui";
 
 const { apiKeyState } = vi.hoisted(() => ({
     apiKeyState: {
@@ -73,7 +73,7 @@ vi.mock("./TRTable", () => ({ TRTable: () => <div /> }));
 vi.mock("./TRSidePanel", () => ({ TRSidePanel: () => null }));
 vi.mock("./TRChatPanel", () => ({ TRChatPanel: () => null }));
 vi.mock("./AddColumnModal", () => ({ AddColumnModal: () => null }));
-vi.mock("./TRWorkflowModal", () => ({ TRWorkflowModal: () => null }));
+vi.mock("./TRSkillModal", () => ({ TRSkillModal: () => null }));
 vi.mock("../modals/AddDocumentsModal", () => ({ AddDocumentsModal: () => null }));
 vi.mock("../modals/AccessModal", () => ({ AccessModal: () => null }));
 vi.mock("../popups/ApiKeyMissingPopup", () => ({

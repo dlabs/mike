@@ -122,6 +122,13 @@ describe("Drive write access", () => {
     expect(vi.mocked(fetch).mock.calls.every(([,init]) => !init?.method || init.method === "GET")).toBe(true);
   });
 
+  it("asks before a write when the connection has no recorded choice, but not before a read", async () => {
+    const s = store();
+    delete s.tokens[0].require_write_approval;
+    expect((await planGoogleDriveCall(personalConnectorOwner("user-1"), "google_drive_create_folder", { name: "Folder" }, s.db)).type).toBe("approval");
+    expect(await planGoogleDriveCall(personalConnectorOwner("user-1"), "google_drive_search", { query: "x" }, s.db)).toEqual({ type: "run" });
+  });
+
   it("reads a file's state once for a write that needs no approval", async () => {
     const s = store();
     const result = await executeGoogleDriveToolCall(personalConnectorOwner("user-1"), "google_drive_update_file", { file_id: "file-1", name: "Changed" }, s.db);
@@ -349,6 +356,15 @@ describe("Drive write HTTP operations", () => {
 });
 
 describe("Drive write approvals", () => {
+  it("requires approval for a shared skill despite a Drive opt-out, including at execution", async () => {
+    const { db } = store();
+    const owner = { ...personalConnectorOwner("user-1"), forceWriteApproval: true };
+    const name = "google_drive_create_folder";
+    expect((await planGoogleDriveCall(owner, name, { name: "Folder" }, db)).type).toBe("approval");
+    expect((await executeGoogleDriveToolCall(owner, name, { name: "Folder" }, db)).event.status).toBe("error");
+    expect(mutations()).toEqual([]);
+  });
+
   it("rechecks the grant after metadata reads and before sending a mutation", async () => {
     const s = store({ require_write_approval: true });
     const item = await approval(s.db);

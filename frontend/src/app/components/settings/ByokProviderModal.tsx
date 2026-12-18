@@ -17,7 +17,7 @@ import {
   normalizeVertexLocation,
 } from "@/app/lib/cloudProviderSettings";
 import type { ApiKeyProvider, ApiKeySettings } from "@/app/lib/mikeApi";
-import { isRouterSlug } from "@/shared/lib/modelCatalog";
+import { isRouterSlug } from "@mike/client";
 
 export type ByokProvider = {
   provider: ApiKeyProvider;
@@ -164,6 +164,7 @@ export function ByokProviderModal({ provider, enabledToggle, store, onClose }: {
       key={provider.provider}
       variant="modal"
       label={provider.label}
+      owner={store ? "the organization's" : "your"}
       hasSavedKey={hasSavedKey}
       keyLabel={provider.keyLabel}
       validateKey={provider.provider === "vertex" ? validateVertexKey : undefined}

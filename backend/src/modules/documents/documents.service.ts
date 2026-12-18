@@ -20,13 +20,13 @@
 // creation, activation, replacement, copying, and cleanup use this facade.
 
 export {
+    canManageDocument,
     getDocument,
     deleteDocument,
 } from "./documents.access";
 
 export {
     getDisplayableVersion,
-    collectFolderDescendantIds,
     resolveZipExportDocuments,
     getDownloadUrl,
     getFileStreamSource,
@@ -64,4 +64,8 @@ export { createDocumentVersions, activateDocumentVersion, updateDocumentVersion 
 export { runConversionJob, setDocumentTerminalStatus } from "./documents.conversion";
 
 export { handleDocumentExtractText, markDocumentTextFailed, backfillDocumentText } from "./documents.indexing";
-export { findDocumentText, readStoredDocumentText } from "./documents.textSearch";
+export { findDocumentText, readStoredDocumentText, storedDocumentTextCurrent } from "./documents.textSearch";
+
+export { getDocumentStatuses } from "./documents.status";
+
+export { prepareDocumentReviewEdits, publishDocumentReview, discardUnpublishedReviewUpload, DocumentReviewRetryableError } from "./documents.reviewPublication";

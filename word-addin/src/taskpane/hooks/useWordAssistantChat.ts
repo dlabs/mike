@@ -1,3 +1,5 @@
+import { BACKEND_REPORTING_OWNER } from "@mike/client";
+import { createRedlineStreamProjector } from "../lib/redline";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   resumeAssistant,
@@ -7,7 +9,7 @@ import {
   type WordClientToolCall,
   type WordTurnHandlers,
 } from "../api/stream";
-import { reportError } from "../lib/errorReporting";
+import { isReported, reportError } from "../lib/errorReporting";
 import { postWordChatToolResult, stopWordChatTurn } from "../api/mikeApi";
 import { useWordDoc } from "./useWordDoc";
 import type {
@@ -172,6 +174,8 @@ interface UseWordAssistantChatOptions {
   wordDocumentId: string;
   wordChatStorage: WordChatStorageMode;
   wordChatOwnerId: string;
+  /** "personal" or an organization id: the workspace a new chat starts in. */
+  workspace: string;
   editApplyMode: "direct" | "approval";
   editController: WordEditStreamController;
 }
@@ -185,6 +189,7 @@ export function useWordAssistantChat({
   wordDocumentId,
   wordChatStorage,
   wordChatOwnerId,
+  workspace,
   editApplyMode,
   editController,
 }: UseWordAssistantChatOptions): WordAssistantChatController {
@@ -340,7 +345,7 @@ export function useWordAssistantChat({
               role: "user",
               content: text,
               files: submission.files,
-              workflow: submission.workflow,
+              skill: submission.skill,
               playbook: submission.playbook,
             }
           : null;
@@ -406,6 +411,7 @@ export function useWordAssistantChat({
         if (!requestIsCurrent()) return;
 
         let streamedContent = "";
+        const redlineProjector = createRedlineStreamProjector();
         let assistantCitations: SavedMessage["citations"];
         // Canonical rows for this turn's tool-proposed edits. A live turn
         // learns an edit exists when the call is forwarded, long before the
@@ -451,6 +457,7 @@ export function useWordAssistantChat({
                 messageId,
                 streamedContent,
                 assistantMessageHasStableId,
+                redlineProjector.projection,
               );
             }
           }
@@ -806,6 +813,7 @@ export function useWordAssistantChat({
           const onStreamText = (chunk: string): void => {
               if (!requestIsCurrent()) return;
               streamedContent += chunk;
+              redlineProjector.append(chunk);
               assistantEvents = appendAssistantContent(assistantEvents, chunk);
               redlineParsePending = true;
               publishAssistantEvents();
@@ -835,7 +843,7 @@ export function useWordAssistantChat({
                           ? assistantContentForModel(message)
                           : message.content,
                       files: message.files,
-                      workflow: message.workflow,
+                      skill: message.skill,
                       playbook: message.playbook,
                     })),
                     documentContext,
@@ -845,6 +853,7 @@ export function useWordAssistantChat({
                     wordDocumentId,
                     documentName: readCurrentDocumentName(),
                     wordChatStorage,
+                    workspace,
                     editApplyMode,
                   },
                   onStreamText,
@@ -895,6 +904,7 @@ export function useWordAssistantChat({
               assistantMessageId,
               streamedContent,
               assistantMessageHasStableId,
+              redlineProjector.projection,
             );
             // A malformed block (e.g. no usable replacement or format) never
             // seals; settle its card on "incomplete" rather than leaving the
@@ -942,7 +952,7 @@ export function useWordAssistantChat({
           // state below always builds on the latest transcript.
           publishAssistantEventsNow();
           const sessionIsCurrent = sendIsCurrent();
-          if (!controller.signal.aborted && !(error instanceof WordChatTerminalError && error.reportingOwner === "backend")) {
+          if (!controller.signal.aborted && !isReported(error) && !(error instanceof WordChatTerminalError && error.reportingOwner === BACKEND_REPORTING_OWNER)) {
             // The stream failed for a reason other than the user stopping
             // it. The 5xx/network layers already reported transport-level
             // failures; this is the only report for mid-stream `error`
@@ -1053,11 +1063,16 @@ export function useWordAssistantChat({
                     const sameChat =
                       mountedRef.current &&
                       generation === sessionGenerationRef.current;
-                    notifyInfo(
-                      sameChat
-                        ? "A newer message was sent after this one, so Retry no longer applies to it."
-                        : "This chat has changed. Open the original chat to check its answer.",
-                    );
+                    if (sameChat)
+                      notifyInfo(
+                        "Message replaced",
+                        "A newer message was sent after this one, so Retry no longer applies to it.",
+                      );
+                    else
+                      notifyInfo(
+                        "This chat has changed",
+                        "Open the original chat to check its answer.",
+                      );
                     return;
                   }
                   if (sendingRef.current || isResponseLoadingRef.current) {
@@ -1175,6 +1190,7 @@ export function useWordAssistantChat({
       wordChatOwnerId,
       wordChatStorage,
       wordDocumentId,
+      workspace,
     ],
   );
 

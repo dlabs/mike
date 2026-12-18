@@ -1,8 +1,10 @@
 "use client";
 
+import { indexFolderDirectory } from "./folderDirectoryIndex";
 import {
   type ReactNode,
   type UIEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -14,8 +16,8 @@ import { FileTypeIcon } from "./FileTypeIcon";
 import { ProjectSvgIcon, SubfolderSvgIcon } from "./FolderSvgIcon";
 import { SearchBar } from "@/app/components/ui/search-bar";
 import { SelectionCheckbox as DirectorySelectionCheckbox } from "@/app/components/ui/selection-checkbox";
-import { TabPillButtonUI } from "@/shared/ui/TabPillButtonUI";
-import { SkeletonLine } from "./TablePrimitive";
+import { TabPillButtonUI } from "@mike/ui";
+import { SkeletonLine, watchJoinedSelectedRows } from "./TablePrimitive";
 import { TableLoadMoreRow } from "./TableLoadMoreRow";
 import { useDirectoryData, type DirectoryTab } from "./useDirectoryData";
 import { useDebouncedValue } from "@/app/hooks/useDebouncedValue";
@@ -24,15 +26,23 @@ import {
   searchProjectDirectory,
 } from "@/app/lib/mikeApi";
 import { useDocumentWorkspace } from "@/app/contexts/WorkspaceContext";
+import { missingById } from "@/app/lib/idCollections";
 import {
-    LIQUID_GLASS_MODAL_ROW_HOVER_CLASS,
-    LIQUID_GLASS_MODAL_ROW_SELECTED_CLASS,
+    LIQUID_GLASS_HOVER_CLASS,
+    LIQUID_GLASS_SELECTED_CLASS,
 } from "@/app/components/ui/liquid-surface";
 
 type DirectoryFolder = Pick<
     LibraryFolder,
     "id" | "name" | "parent_folder_id" | "created_at"
 >;
+
+/**
+ * A document row. Selected rows that meet are marked as joined, as a table's
+ * are (TablePrimitive), so globals.css squares the corners where they meet
+ * and a run of them reads as one block.
+ */
+const DIRECTORY_ROW_SELECTOR = '[data-slot="directory-row"]';
 
 const DIRECTORY_GRID_CLASS =
     "grid grid-cols-[14px_14px_minmax(0,1fr)_48px_84px_64px] items-center gap-2";
@@ -85,7 +95,7 @@ function versionLabel(doc: Document) {
   return typeof n === "number" && Number.isFinite(n) && n >= 1 ? `${n}` : null;
 }
 
-export function DocFileIcon({ fileType }: { fileType: string | null }) {
+function DocFileIcon({ fileType }: { fileType: string | null }) {
     return <FileTypeIcon fileType={fileType} className="h-3.5 w-3.5" />;
 }
 
@@ -155,6 +165,13 @@ function WorkspaceFileDirectory({
   selectionDisabled = false,
 }: FileDirectoryProps) {
   const autoLoadTriggeredRef = useRef(false);
+  // The list mounts only once there is something to show, so it is watched
+  // from its ref rather than an effect.
+  const watchDirectoryJoins = useCallback(
+    (list: HTMLDivElement | null) =>
+      list ? watchJoinedSelectedRows(list, DIRECTORY_ROW_SELECTOR) : undefined,
+    [],
+  );
     const [expandedProjects, setExpandedProjects] = useState<Set<string>>(
         new Set(),
     );
@@ -307,12 +324,7 @@ function WorkspaceFileDirectory({
         () =>
             showTabs
                 ? [
-                      ...documents.filter(
-                          (doc) =>
-                              !standaloneDocuments.some(
-                                  (loadedDoc) => loadedDoc.id === doc.id,
-                              ),
-                      ),
+                      ...missingById(standaloneDocuments, documents),
                       ...standaloneDocuments,
                   ]
                 : documents,
@@ -521,55 +533,55 @@ function WorkspaceFileDirectory({
         return doc.folder_id ?? doc.library_folder_id ?? null;
     }
 
-    function childFolders(
-        folders: DirectoryFolder[],
-        parentFolderId: string | null,
-    ) {
-        return folders.filter(
-            (folder) => (folder.parent_folder_id ?? null) === parentFolderId,
-        );
+    // Per-render dataset caches: all levels share one index. Selection changes
+    // recompute scalar aggregates, never lists of every descendant per folder.
+    const directoryIndexes = new Map<DirectoryFolder[], Map<Document[], ReturnType<typeof indexFolderDirectory<DirectoryFolder, Document>>>>();
+    function directoryIndex(allFolders: DirectoryFolder[], docs: Document[]) {
+        let byDocuments = directoryIndexes.get(allFolders);
+        if (!byDocuments) directoryIndexes.set(allFolders, byDocuments = new Map());
+        let index = byDocuments.get(docs);
+        if (!index) {
+            index = indexFolderDirectory(allFolders, docs, documentFolderId, checkedIds);
+            byDocuments.set(docs, index);
+        }
+        return index;
     }
-
+    const childIndexes = new Map<DirectoryFolder[], Map<string | null, DirectoryFolder[]>>();
+    function childFolders(allFolders: DirectoryFolder[], parent: string | null) {
+        let index = childIndexes.get(allFolders);
+        if (!index) {
+            index = indexFolderDirectory(allFolders, [], () => null).children;
+            childIndexes.set(allFolders, index);
+        }
+        return index.get(parent) ?? [];
+    }
+    const documentIndexes = new Map<Document[], Map<string | null, Document[]>>();
     function folderDocuments(docs: Document[], folderId: string | null) {
-        return docs.filter((doc) => documentFolderId(doc) === folderId);
+        let index = documentIndexes.get(docs);
+        if (!index) {
+            index = indexFolderDirectory([], docs, documentFolderId).direct;
+            documentIndexes.set(docs, index);
+        }
+        return index.get(folderId) ?? [];
     }
-
-    function collectFolderDocuments(
-        folders: DirectoryFolder[],
-        docs: Document[],
-        folderId: string,
-    ): Document[] {
-        const directDocs = folderDocuments(docs, folderId);
-        const nestedDocs = childFolders(folders, folderId).flatMap((folder) =>
-            collectFolderDocuments(folders, docs, folder.id),
-        );
-        return [...directDocs, ...nestedDocs];
+    const loadedIndexes = new Map<DirectoryFolder[], Map<string, ReturnType<typeof indexFolderDirectory>["summaries"]>>();
+    function folderIsFullyLoaded(allFolders: DirectoryFolder[], folderId: string, libraryTab?: "files" | "templates", projectId?: string) {
+        let contexts = loadedIndexes.get(allFolders);
+        if (!contexts) loadedIndexes.set(allFolders, contexts = new Map());
+        const context = libraryTab ?? projectId ?? "external";
+        let summaries = contexts.get(context);
+        if (!summaries) {
+            summaries = indexFolderDirectory(allFolders, [], () => null, checkedIds, id => {
+                const loaded = libraryTab ? loadedFolderIds[libraryTab].has(id)
+                    : projectId ? loadedProjectLevels.has(`${projectId}:${id}`) : externalLoadedFolderIds.has(id);
+                const more = libraryTab ? documentsHasMoreByLevel[libraryTab][id]
+                    : projectId ? projectDocumentsHasMoreByLevel[`${projectId}:${id}`] : documentsHasMoreByFolder[id];
+                return loaded && !more;
+            }).summaries;
+            contexts.set(context, summaries);
+        }
+        return summaries.get(folderId)?.fullyLoaded ?? false;
     }
-
-  function folderIsFullyLoaded(
-    allFolders: DirectoryFolder[],
-    folderId: string,
-    libraryTab?: "files" | "templates",
-    projectId?: string,
-  ): boolean {
-    const levelLoaded = libraryTab
-      ? loadedFolderIds[libraryTab].has(folderId)
-      : projectId
-        ? loadedProjectLevels.has(`${projectId}:${folderId}`)
-        : externalLoadedFolderIds.has(folderId);
-    const levelHasMore = libraryTab
-      ? !!documentsHasMoreByLevel[libraryTab][folderId]
-      : projectId
-        ? !!projectDocumentsHasMoreByLevel[`${projectId}:${folderId}`]
-        : !!documentsHasMoreByFolder[folderId];
-    return (
-      levelLoaded &&
-      !levelHasMore &&
-      childFolders(allFolders, folderId).every((child) =>
-        folderIsFullyLoaded(allFolders, child.id, libraryTab, projectId),
-      )
-    );
-  }
 
   function toggleLibraryFolder(
     folderId: string,
@@ -615,13 +627,13 @@ function WorkspaceFileDirectory({
         return (
             <label
                 key={doc.id}
+                data-slot="directory-row"
+                data-selected={selected ? "true" : undefined}
                 style={{ paddingLeft: indentedRowPadding(depth) }}
-                className={`w-full rounded-md ${DIRECTORY_GRID_CLASS} py-2 pr-2 text-left text-xs transition-all ${
+                className={`w-full rounded-md ${DIRECTORY_GRID_CLASS} py-2 pr-2 text-left text-xs transition-colors ${
                     disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"
                 } ${
-          selected
-            ? LIQUID_GLASS_MODAL_ROW_SELECTED_CLASS
-            : LIQUID_GLASS_MODAL_ROW_HOVER_CLASS
+          selected ? LIQUID_GLASS_SELECTED_CLASS : LIQUID_GLASS_HOVER_CLASS
                 }`}
             >
                 <DirectorySelectionCheckbox
@@ -655,7 +667,8 @@ function WorkspaceFileDirectory({
     projectId?: string,
     ): ReactNode {
         return childFolders(folders, parentFolderId).map((folder) => {
-            const docsInFolder = collectFolderDocuments(folders, docs, folder.id);
+            const directory = directoryIndex(folders, docs);
+            const summary = directory.summaries.get(folder.id)!;
       const directDocs = folderDocuments(docs, folder.id);
       const visibleDirectDocs =
         !q && documentLimitByLevel[folder.id] != null
@@ -668,16 +681,16 @@ function WorkspaceFileDirectory({
         projectId,
       );
             const allSelected =
-                docsInFolder.length > 0 &&
-                docsInFolder.every((doc) => checkedIds.has(doc.id));
+                summary.count > 0 &&
+                summary.selected === summary.count;
             const someSelected =
-        docsInFolder.some((doc) => checkedIds.has(doc.id)) && !allSelected;
+        summary.selected > 0 && !allSelected;
             const isExpanded = !!q || expandedLibraryFolders.has(folder.id);
             return (
                 <div key={folder.id}>
                     <div
                         style={{ paddingLeft: indentedRowPadding(depth) }}
-                        className={`w-full rounded-md ${DIRECTORY_GRID_CLASS} py-2 pr-2 text-xs transition-all ${LIQUID_GLASS_MODAL_ROW_HOVER_CLASS}`}
+                        className={`w-full rounded-md ${DIRECTORY_GRID_CLASS} py-2 pr-2 text-xs transition-colors ${LIQUID_GLASS_HOVER_CLASS}`}
                     >
                         <DirectorySelectionCheckbox
                             checked={allSelected}
@@ -685,14 +698,14 @@ function WorkspaceFileDirectory({
                             disabled={
                                 selectionDisabled ||
                                 !folderSelectionReady ||
-                                docsInFolder.length === 0
+                                summary.count === 0
                             }
                             label={
                                 folderSelectionReady
                                     ? `Select all files in ${folder.name}`
                                     : `Expand ${folder.name} and load all files before selecting it`
                             }
-                            onChange={() => toggleDocuments(docsInFolder)}
+                            onChange={() => toggleDocuments(directory.collect(folder.id))}
                         />
                         <button
                             type="button"
@@ -726,8 +739,8 @@ function WorkspaceFileDirectory({
                             {formatDate(folder.created_at) ?? "--"}
                         </span>
                         <span className="truncate text-right text-gray-400">
-                            {docsInFolder.length}{" "}
-                            {docsInFolder.length === 1 ? "file" : "files"}
+                            {summary.count}{" "}
+                            {summary.count === 1 ? "file" : "files"}
                         </span>
                         </button>
                     </div>
@@ -936,6 +949,7 @@ function WorkspaceFileDirectory({
                 <div className="flex min-h-0 flex-1 flex-col">
                     <FileDirectoryHeader />
                     <div
+                      ref={watchDirectoryJoins}
                       aria-label="File directory"
                       className="min-h-0 flex-1 overflow-y-auto"
                       onScroll={handleDirectoryScroll}
@@ -1113,7 +1127,7 @@ function WorkspaceFileDirectory({
                             return (
                                 <div key={project.id}>
                                     <div
-                                        className={`w-full rounded-md ${DIRECTORY_GRID_CLASS} px-2 py-2 text-xs transition-all text-left ${LIQUID_GLASS_MODAL_ROW_HOVER_CLASS}`}
+                                        className={`w-full rounded-md ${DIRECTORY_GRID_CLASS} px-2 py-2 text-xs transition-colors text-left ${LIQUID_GLASS_HOVER_CLASS}`}
                                     >
                                         <DirectorySelectionCheckbox
                                             checked={allProjectDocsSelected}
@@ -1305,8 +1319,11 @@ function FileDirectoryControls({
                     {tabs.map((tab) => {
                         const active = activeTab === tab.value;
                         return (
+                            // Plain, as a table toolbar's tabs are: text,
+                            // with a grey fill on hover and on the active one.
                             <TabPillButtonUI
                                 key={tab.value}
+                                surface="plain"
                                 active={active}
                                 onClick={() => onChange(tab.value)}
                             >

@@ -26,7 +26,7 @@ import {
   LibrarySkeuoIcon,
   OrganizationSkeuoIcon,
   TabularReviewSkeuoIcon,
-  WorkflowSkeuoIcon,
+  SkillSkeuoIcon,
 } from "@/app/components/shared/AppSidebarSkeuoIcons";
 import { FileTypeIcon } from "@/app/components/shared/FileTypeIcon";
 import {
@@ -63,7 +63,8 @@ import {
 } from "@/app/lib/mikeApi";
 import { notifySuccess, userFacingApiError } from "@/app/lib/userFacingError";
 import { cn } from "@/app/lib/utils";
-import { DropdownItem } from "@/shared/ui/dropdown";
+import { DropdownItem } from "@mike/ui";
+import { useIdSet } from "@/app/hooks/useIdSet";
 
 type Kind = OrgDepartureItem["kind"];
 
@@ -72,10 +73,10 @@ const KIND_GROUPS: { kind: Kind; label: string; one: string; many: string }[] =
   [
     { kind: "project", label: "Projects", one: "project", many: "projects" },
     {
-      kind: "workflow",
-      label: "Workflows",
-      one: "workflow",
-      many: "workflows",
+      kind: "skill",
+      label: "Skills",
+      one: "skill",
+      many: "skills",
     },
     { kind: "chat", label: "Chats", one: "chat", many: "chats" },
     {
@@ -126,7 +127,7 @@ function deadline(expiresAt: string, now: number) {
   };
 }
 
-/** What a project or workflow holds; nothing for the other kinds. */
+/** What a project or skill holds; nothing for the other kinds. */
 function contentsLabel(item: OrgDepartureItem) {
   if (!item.contents) return "";
   const parts = [
@@ -136,7 +137,7 @@ function contentsLabel(item: OrgDepartureItem) {
       count(item.contents.tabular_reviews, "review"),
   ].filter(Boolean);
   if (parts.length) return parts.join(", ");
-  // A workflow with no files of its own still has its steps.
+  // A skill with no files of its own still has its steps.
   return item.kind === "project" ? "Empty" : "";
 }
 
@@ -173,7 +174,7 @@ function KindIcon({
     ) : (
       <ClosedProjectSvgIcon className={ICON_CLASS} />
     );
-  if (kind === "workflow") return <WorkflowSkeuoIcon className={ICON_CLASS} />;
+  if (kind === "skill") return <SkillSkeuoIcon className={ICON_CLASS} />;
   if (kind === "chat") return <ChatSkeuoIcon className={ICON_CLASS} />;
   if (kind === "tabular_review")
     return <TabularReviewSkeuoIcon className={ICON_CLASS} />;
@@ -275,19 +276,21 @@ export function OrganizationDepartedMembers({
     () => departures.flatMap((departure) => departure.items.map((i) => i.id)),
     [departures],
   );
-  const selected = useMemo(
-    () => selectedIds.filter((id) => visibleIds.includes(id)),
-    [selectedIds, visibleIds],
-  );
+  const selected = useMemo(() => {
+    const visible = new Set(visibleIds);
+    return selectedIds.filter((id) => visible.has(id));
+  }, [selectedIds, visibleIds]);
+  const selectedSet = useIdSet(selected);
   const isSelected = (ids: string[]) =>
-    ids.length > 0 && ids.every((id) => selected.includes(id));
+    ids.length > 0 && ids.every((id) => selectedSet.has(id));
   const isPartlySelected = (ids: string[]) =>
-    !isSelected(ids) && ids.some((id) => selected.includes(id));
+    !isSelected(ids) && ids.some((id) => selectedSet.has(id));
 
   function toggle(ids: string[]) {
+    const toggled = new Set(ids);
     setSelectedIds(
       isSelected(ids)
-        ? selected.filter((id) => !ids.includes(id))
+        ? selected.filter((id) => !toggled.has(id))
         : [...new Set([...selected, ...ids])],
     );
   }
@@ -344,7 +347,7 @@ export function OrganizationDepartedMembers({
         );
       else
         notifySuccess(
-          `Reassigned to ${owner?.display_name || owner?.email || "the selected member"}.`,
+          `Reassigned to ${owner?.display_name || owner?.email || "the selected member"}`,
         );
       await load();
     } catch (error) {
@@ -364,7 +367,7 @@ export function OrganizationDepartedMembers({
         setFailure(
           `${count(result.unresolved, "item")} could not be deleted. Try again.`,
         );
-      else notifySuccess("Archived work deleted.");
+      else notifySuccess("Archived work deleted");
       await load();
     } catch (error) {
       setDeleting(null);
@@ -717,7 +720,7 @@ export function OrganizationDepartedMembers({
                                 ids: [item.id],
                                 label: item.title,
                               };
-                              const itemSelected = selected.includes(item.id);
+                              const itemSelected = selectedSet.has(item.id);
                               return (
                                 <TableRow
                                   key={item.id}
@@ -789,7 +792,7 @@ export function OrganizationDepartedMembers({
         onClose={() => {
           if (!working) setReassigning(null);
         }}
-        breadcrumbs={["Organization", "Departed members", "Reassign"]}
+        breadcrumbs={["Organization Settings", "Departed members", "Reassign"]}
         size="sm"
         cancelAction={{
           label: "Cancel",
@@ -804,7 +807,7 @@ export function OrganizationDepartedMembers({
       >
         <div className="space-y-4 pb-4">
           <p className="text-sm text-gray-700 [overflow-wrap:anywhere]">
-            Choose who takes over {reassigning?.label}. Projects and workflows
+            Choose who takes over {reassigning?.label}. Projects and skills
             keep their contents, and the work stays private to its new owner.
           </p>
           <ModalSelect

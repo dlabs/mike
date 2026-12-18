@@ -11,13 +11,14 @@ import type {
   DocTableSelectionActions,
 } from "@/app/components/documents/DocTable";
 import { PageHeader } from "@/app/components/shared/PageHeader";
+import { OpenPage } from "@/app/components/shared/PageSheet";
 import { WarningPopup } from "@/app/components/popups/WarningPopup";
 import type { RowAddStatus } from "@/app/components/shared/RowActions";
 import { SelectionActionsMenu } from "@/app/components/shared/SelectionActionsMenu";
 import { TableToolbar } from "@/app/components/shared/TableToolbar";
 import type { Document } from "@/app/components/shared/types";
 import { userFacingApiError } from "@/app/lib/userFacingError";
-import { TabPillButtonUI } from "@/shared/ui/TabPillButtonUI";
+import { TabPillButtonUI } from "@mike/ui";
 import { useLibraryWorkspace } from "./LibraryWorkspace";
 import {
   addPresetTemplate,
@@ -123,7 +124,7 @@ export function PresetTemplatesPage({
         setError(
           userFacingApiError(
             caught,
-            "Could not add this preset. Please try again.",
+            "Something went wrong. Please try again.",
           ),
         );
       } finally {
@@ -175,7 +176,7 @@ export function PresetTemplatesPage({
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <OpenPage>
       <PageHeader
         breadcrumbs={[
           { label: "Library", onClick: () => router.push("/library") },
@@ -237,9 +238,10 @@ export function PresetTemplatesPage({
       </div>
       <WarningPopup
         open={error !== null}
+        title="Preset not added"
         message={error}
         onClose={() => setError(null)}
       />
-    </div>
+    </OpenPage>
   );
 }

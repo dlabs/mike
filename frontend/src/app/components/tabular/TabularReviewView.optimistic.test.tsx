@@ -14,6 +14,8 @@ import {
     screen,
     waitFor,
 } from "@testing-library/react";
+import { useSyncExternalStore } from "react";
+import type { ReviewCellStore } from "./reviewCellStore";
 import userEvent from "@testing-library/user-event";
 
 import {
@@ -30,13 +32,14 @@ import type {
     TabularReviewRow,
 } from "../shared/types";
 import { TRView } from "./TabularReviewView";
-import { ToastViewportUI, clearToasts } from "@/shared/ui/ToastUI";
+import { ToastViewportUI, clearToasts } from "@mike/ui";
 
 const { tableProps } = vi.hoisted(() => ({
     tableProps: {
         current: null as null | {
             columns: ColumnConfig[];
             cells: TabularCell[];
+            cellStore: ReviewCellStore;
             rows: TabularReviewRow[];
             onUpdateColumn: (column: ColumnConfig) => void;
             onDeleteColumn: (columnIndex: number) => void;
@@ -73,12 +76,20 @@ vi.mock("@/app/contexts/UserProfileContext", () => ({
         apiKeysDegraded: true,
     }),
 }));
-vi.mock("./TRWorkflowModal", () => ({
-    TRWorkflowModal: ({ onApply }: { onApply: (workflow: unknown) => void }) =>
-        <button onClick={() => onApply({ metadata: {title: "New workflow"}, columns_config: [{index: 0, name: "New column", prompt: "new?"}] })}>Apply test workflow</button>,
+vi.mock("./TRSkillModal", () => ({
+    TRSkillModal: ({ onApply }: { onApply: (skill: unknown) => void }) =>
+        <button onClick={() => onApply({ metadata: {title: "New skill"}, columns_config: [{index: 0, name: "New column", prompt: "new?"}] })}>Apply test skill</button>,
 }));
 vi.mock("./TRChatPanel", () => ({ TRChatPanel: () => <div /> }));
 vi.mock("./TRSidePanel", () => ({ TRSidePanel: () => <div /> }));
+function ObservedTestCell({ cell, store }: { cell: TabularCell; store: ReviewCellStore }) {
+    const current = useSyncExternalStore(
+        listener => store.subscribeCell(cell.row_id, cell.column_index, listener),
+        () => store.get(cell.row_id, cell.column_index),
+    );
+    return <div data-testid={`cell-${cell.id}`}>{current?.content?.summary ?? ""}</div>;
+}
+
 vi.mock("./TRTable", () => ({
     // A stand-in for the grid: it publishes the props the view hands it so a
     // test can drive a column edit, and renders the state it was given so a
@@ -96,9 +107,7 @@ vi.mock("./TRTable", () => ({
                     <div key={row.id} data-testid={`row-${row.id}`} />
                 ))}
                 {props.cells.map((cell) => (
-                    <div key={cell.id} data-testid={`cell-${cell.id}`}>
-                        {cell.content?.summary ?? ""}
-                    </div>
+                    <ObservedTestCell key={cell.id} cell={cell} store={props.cellStore} />
                 ))}
             </div>
         );
@@ -530,14 +539,14 @@ describe("TRView optimistic reverts", () => {
         );
         expect(uploadReviewDocument).toHaveBeenCalledTimes(1);
     });
-    it("refreshes a saved workflow without resaving columns or clearing results again", async () => {
+    it("refreshes a saved skill without resaving columns or clearing results again", async () => {
         const user = userEvent.setup();
         vi.mocked(getTabularReview).mockResolvedValue(detail({ rows: [makeRow("r1")] }));
         vi.mocked(clearTabularCells).mockResolvedValue(undefined);
         vi.mocked(updateTabularReview).mockImplementation(async (_id, patch) => ({ ...detail().review, ...patch }));
         await renderView();
         vi.mocked(getTabularReview).mockRejectedValueOnce(new TypeError("Failed to fetch"));
-        await user.click(screen.getByRole("button", {name: "Apply test workflow"}));
+        await user.click(screen.getByRole("button", {name: "Apply test skill"}));
         await screen.findByRole("alert");
         expect(screen.getByTestId("col-0")).toHaveTextContent("New column");
         vi.mocked(getTabularReview).mockResolvedValue(detail({ columns: [{index: 0, name: "New column", prompt: "new?"}], rows: [makeRow("r1")], cells: [makeCell("r1", "Fresh answer")] }));

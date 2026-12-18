@@ -28,6 +28,7 @@ import { ConfirmPopup } from "@/app/components/popups/ConfirmPopup";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useWorkspaceOrgId, useWorkspaceParam } from "@/app/contexts/WorkspaceContext";
 import { PageHeader } from "@/app/components/shared/PageHeader";
+import { OpenPage } from "@/app/components/shared/PageSheet";
 import { PAGE_HEADER_TITLE_CLASS } from "@/app/components/shared/pageHeaderStyles";
 import type { TableSortDirection } from "@/app/components/shared/TablePrimitive";
 import {
@@ -40,6 +41,7 @@ import {
     notifyBulkReviewDeleteOutcome,
 } from "@/app/lib/deleteTabularReviewsWithConcurrency";
 import { useQueryParamTab } from "@/app/hooks/useQueryParamTab";
+import { useIdSet } from "@/app/hooks/useIdSet";
 
 type ReviewScope = TabularReviewScope;
 
@@ -104,6 +106,7 @@ function TabularReviewsWorkspacePage({ workspace }: { workspace?: string }) {
         scope: activeScope,
         sort,
     });
+    const selectedIdSet = useIdSet(selectedIds);
     /**
      * A refusal plus the person who can lift it. Unlike the projects overview,
      * the reviews overview RPC returns no contact columns at all — only
@@ -153,7 +156,7 @@ function TabularReviewsWorkspacePage({ workspace }: { workspace?: string }) {
 
     const allSelected =
         visibleReviews.length > 0 &&
-        visibleReviews.every((r) => selectedIds.includes(r.id));
+        visibleReviews.every((r) => selectedIdSet.has(r.id));
 
     function toggleAll() {
         if (allSelected) {
@@ -348,8 +351,9 @@ function TabularReviewsWorkspacePage({ workspace }: { workspace?: string }) {
         const blocked = ids.length - owned.length;
         setSelectedIds([]);
         const snapshot = reviews;
+        const ownedIds = new Set(owned);
         setReviews((current) =>
-            current.filter((review) => !owned.includes(review.id)),
+            current.filter((review) => !ownedIds.has(review.id)),
         );
         const { failedIds } =
             await deleteTabularReviewsWithConcurrency(
@@ -398,7 +402,7 @@ function TabularReviewsWorkspacePage({ workspace }: { workspace?: string }) {
     }
 
     return (
-        <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+        <OpenPage>
             {/* Page header */}
             <PageHeader
                 loading={loading}
@@ -528,6 +532,6 @@ function TabularReviewsWorkspacePage({ workspace }: { workspace?: string }) {
                 onCancel={() => setConfirmDeleteAllOpen(false)}
                 onConfirm={() => void handleDeleteSelected()}
             />
-        </div>
+        </OpenPage>
     );
 }
