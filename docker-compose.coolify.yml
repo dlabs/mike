@@ -1,20 +1,28 @@
 # MikeOSS v2 - Coolify deployment (d.labs).
-# Based on upstream docker-compose.yml at v2.0.0, with:
+# Based on upstream docker-compose.yml at v2.2.0, with:
 #  - all host port bindings removed (Coolify/Traefik routes by domain)
 #  - Supabase JWT secret + anon/service keys taken from env (no demo values)
 #  - RustFS credentials taken from env
 #  - bucket CORS generated from FRONTEND_URL (no bind-mounted JSON)
 #  - SMTP configurable from env (defaults to the internal Mailpit catcher)
 #  - env_file replaced by explicit environment so Coolify shows every variable
+#  - db-init rotates every Postgres login role to DB_PASSWORD and keeps
+#    bind-mounting schema/migrations from this checkout (same build, same code)
+#  - a public auth-only gateway listener (docker/gateway-public.conf, :8002)
+#  - storage-guard/storage-cors not used: secrets are required (:?) and
+#    createbucket writes the bucket CORS from FRONTEND_URL itself
+#  - longer LLM stream deadlines (large Bedrock prompts)
 #
 # Public domains (set in Coolify per service):
 #   frontend -> https://<app-host>:3000
-#   gateway  -> https://<auth-host>:8000   (auth confirmation / OAuth links)
+#   gateway  -> https://<auth-host>:8002   (auth only; NEVER 8000 or 8001)
 #   storage  -> https://<s3-host>:9000     (browser direct uploads, signed URLs)
 #
 # Postgres: every login role uses DB_PASSWORD. db-init rotates them on each
 # start (from the old default 'postgres' if needed). The DB is not published.
-# Public auth domain points at gateway:8001 (auth only, no PostgREST/admin).
+# Gateway listeners: 8000 upstream "public" (rate limits, backoff; only reached
+# through 8002), 8001 upstream internal for backend/skill-sync (no limits, open
+# /signup, PostgREST: must never get a domain), 8002 ours, the only public one.
 
 services:
   db:
@@ -68,6 +76,17 @@ services:
       GOTRUE_MAILER_URLPATHS_RECOVERY: /auth/v1/verify
       GOTRUE_MAILER_URLPATHS_INVITE: /auth/v1/verify
       GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE: /auth/v1/verify
+      # v2.2.0: mailed links carry a 10-digit code and expire after 10 min.
+      GOTRUE_MAILER_OTP_LENGTH: "10"
+      GOTRUE_MAILER_OTP_EXP: ${GOTRUE_MAILER_OTP_EXP:-600}
+      # GoTrue's own per-client limits key on this header, which the gateway
+      # overwrites with the caller's address. Values are per 5 min per client.
+      GOTRUE_RATE_LIMIT_HEADER: X-Mike-Client-IP
+      GOTRUE_RATE_LIMIT_VERIFY: "30"
+      GOTRUE_RATE_LIMIT_TOKEN_REFRESH: "150"
+      GOTRUE_RATE_LIMIT_OTP: "30"
+      # Auth mails per hour for the whole instance (all kinds together).
+      GOTRUE_RATE_LIMIT_EMAIL_SENT: ${GOTRUE_RATE_LIMIT_EMAIL_SENT:-100}
     depends_on:
       db:
         condition: service_healthy
@@ -88,15 +107,18 @@ services:
     restart: unless-stopped
 
   gateway:
-    image: nginx:alpine
+    # gateway.conf needs the njs module this release line ships.
+    image: nginx:1.31-alpine
+    command: ["nginx", "-g", "load_module modules/ngx_http_js_module.so; daemon off;"]
     volumes:
       - ./supabase/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./supabase/verify_backoff.js:/etc/nginx/njs/verify_backoff.js:ro
       - ./docker/gateway-public.conf:/etc/nginx/conf.d/public.conf:ro
     depends_on:
       - auth
       - rest
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8000/rest/v1/ || exit 1"]
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8001/rest/v1/ || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -115,6 +137,8 @@ services:
       DATABASE_URL: postgres://postgres:${DB_PASSWORD:?}@db:5432/postgres
       DB_PASSWORD: ${DB_PASSWORD:?}
       MIGRATIONS_DIR: /migrations
+      # adopt-ledger.sh (pre-ledger volumes only) runs migrate.sh from here.
+      MIGRATE_SH: /migrate.sh
     volumes:
       - ./backend/schema.sql:/schema.sql:ro
       - ./backend/migrations:/migrations:ro
@@ -204,7 +228,8 @@ services:
       retries: 20
     restart: unless-stopped
 
-  workflow-sync:
+  # One-shot: download, validate and import the mike-skills catalog.
+  skill-sync:
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -216,17 +241,19 @@ services:
       - API_PUBLIC_URL=${API_PUBLIC_URL:?}
       - DOWNLOAD_SIGNING_SECRET=${DOWNLOAD_SIGNING_SECRET:?}
       - USER_API_KEYS_ENCRYPTION_SECRET=${USER_API_KEYS_ENCRYPTION_SECRET:?}
-      - SUPABASE_URL=http://gateway:8000
+      - SUPABASE_URL=http://gateway:8001
       - SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY:?}
       - SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY:?}
       - R2_ENDPOINT_URL=http://storage:9000
       - R2_ACCESS_KEY_ID=${STORAGE_ACCESS_KEY:?}
       - R2_SECRET_ACCESS_KEY=${STORAGE_SECRET_KEY:?}
       - R2_BUCKET_NAME=mike
-      - MIKE_WORKFLOWS_REPOSITORY=${MIKE_WORKFLOWS_REPOSITORY:-Open-Legal-Products/mike-workflows}
-      - MIKE_WORKFLOWS_REF=${MIKE_WORKFLOWS_REF:-main}
+      - MIKE_SKILLS_REPOSITORY=${MIKE_SKILLS_REPOSITORY:-Open-Legal-Products/mike-skills}
+      - MIKE_SKILLS_REF=${MIKE_SKILLS_REF:-main}
+      - MIKE_SKILLS_GITHUB_TOKEN=${MIKE_SKILLS_GITHUB_TOKEN:-}
       - SENTRY_DISABLED=${SENTRY_DISABLED:-true}
-    command: ["npm", "run", "sync:workflows"]
+    # run-role.sh starts it with only the skill-sync role's secrets.
+    command: ["bash", "/app/scripts/run-role.sh", "skill-sync", "npm", "run", "sync:skills"]
     depends_on:
       db-init:
         condition: service_completed_successfully
@@ -252,7 +279,7 @@ services:
       - USER_API_KEYS_ENCRYPTION_SECRET=${USER_API_KEYS_ENCRYPTION_SECRET:?}
       - MCP_CONNECTORS_ENCRYPTION_SECRET=${MCP_CONNECTORS_ENCRYPTION_SECRET:-}
       - MANIFEST_SIGNING_KEY=${MANIFEST_SIGNING_KEY:-}
-      - SUPABASE_URL=http://gateway:8000
+      - SUPABASE_URL=http://gateway:8001
       - SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY:?}
       - SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY:?}
       - R2_ENDPOINT_URL=http://storage:9000
@@ -287,7 +314,7 @@ services:
       - BRAVE_SEARCH_API_KEY=${BRAVE_SEARCH_API_KEY:-}
       - TAVILY_API_KEY=${TAVILY_API_KEY:-}
     depends_on:
-      workflow-sync:
+      skill-sync:
         condition: service_completed_successfully
       auth:
         condition: service_started
