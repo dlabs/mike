@@ -230,10 +230,11 @@ services:
 
   # One-shot: download, validate and import the mike-skills catalog.
   skill-sync:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
+    # Same image the backend service builds. No build here: Compose would
+    # otherwise build the backend image twice in parallel, which is more than
+    # the shared Coolify server's memory can take.
     image: mike-backend:local
+    pull_policy: never
     exclude_from_hc: true
     environment:
       - NODE_ENV=${NODE_ENV:-production}
