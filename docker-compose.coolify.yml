@@ -1,4 +1,11 @@
 # MikeOSS v2 - Coolify deployment (d.labs).
+#
+# Images are NOT built on the server: .github/workflows/coolify-images.yml
+# builds them on every push to coolify-v2 (the server runs out of memory
+# building them itself). Wait for that workflow to finish before pressing
+# Redeploy. MIKE_IMAGE_TAG (Coolify env, optional) pins a commit SHA, e.g. to
+# roll back; unset, the latest `coolify-v2` images are pulled.
+#
 # Based on upstream docker-compose.yml at v2.2.0, with:
 #  - all host port bindings removed (Coolify/Traefik routes by domain)
 #  - Supabase JWT secret + anon/service keys taken from env (no demo values)
@@ -125,7 +132,10 @@ services:
     restart: unless-stopped
 
   db-init:
-    image: supabase/postgres:17.6.1.136
+    # The backend image carries schema.sql, migrations/, the scripts and psql,
+    # so the migrations always come from the same commit as the code.
+    image: ghcr.io/dlabs/mike-coolify-backend:${MIKE_IMAGE_TAG:-coolify-v2}
+    pull_policy: always
     exclude_from_hc: true
     depends_on:
       db:
@@ -136,14 +146,9 @@ services:
       DB: postgres://postgres:${DB_PASSWORD:?}@db:5432/postgres
       DATABASE_URL: postgres://postgres:${DB_PASSWORD:?}@db:5432/postgres
       DB_PASSWORD: ${DB_PASSWORD:?}
-      MIGRATIONS_DIR: /migrations
+      MIGRATIONS_DIR: /app/migrations
       # adopt-ledger.sh (pre-ledger volumes only) runs migrate.sh from here.
-      MIGRATE_SH: /migrate.sh
-    volumes:
-      - ./backend/schema.sql:/schema.sql:ro
-      - ./backend/migrations:/migrations:ro
-      - ./backend/scripts/migrate.sh:/migrate.sh:ro
-      - ./docker/db-init/adopt-ledger.sh:/adopt-ledger.sh:ro
+      MIGRATE_SH: /app/scripts/migrate.sh
     entrypoint: ["bash", "-c"]
     command:
       - |
@@ -165,11 +170,11 @@ services:
           echo "waiting for auth schema..."; sleep 2;
         done
         if ! psql "$$DB" -tAc "select to_regclass('public.user_profiles')" | grep -q user_profiles; then
-          psql "$$DB" -v ON_ERROR_STOP=1 -f /schema.sql || exit 1;
+          psql "$$DB" -v ON_ERROR_STOP=1 -f /app/schema.sql || exit 1;
         elif ! psql "$$DB" -tAc "select to_regclass('public.schema_migrations')" | grep -q schema_migrations; then
-          bash /adopt-ledger.sh || exit 1;
+          bash /app/docker/db-init/adopt-ledger.sh || exit 1;
         fi
-        bash /migrate.sh up || exit 1;
+        bash /app/scripts/migrate.sh up || exit 1;
         psql "$$DB" -c "grant usage on schema public to service_role;
           grant all privileges on all tables in schema public to service_role;
           grant all privileges on all sequences in schema public to service_role;
@@ -230,11 +235,8 @@ services:
 
   # One-shot: download, validate and import the mike-skills catalog.
   skill-sync:
-    # Same image the backend service builds. No build here: Compose would
-    # otherwise build the backend image twice in parallel, which is more than
-    # the shared Coolify server's memory can take.
-    image: mike-backend:local
-    pull_policy: never
+    image: ghcr.io/dlabs/mike-coolify-backend:${MIKE_IMAGE_TAG:-coolify-v2}
+    pull_policy: always
     exclude_from_hc: true
     environment:
       - NODE_ENV=${NODE_ENV:-production}
@@ -265,12 +267,8 @@ services:
     restart: "no"
 
   backend:
-    build:
-      context: .
-      dockerfile: backend/Dockerfile
-      args:
-        GIT_SHA: ${GIT_SHA:-}
-    image: mike-backend:local
+    image: ghcr.io/dlabs/mike-coolify-backend:${MIKE_IMAGE_TAG:-coolify-v2}
+    pull_policy: always
     environment:
       - PORT=3001
       - NODE_ENV=${NODE_ENV:-production}
@@ -326,12 +324,9 @@ services:
     restart: unless-stopped
 
   frontend:
-    build:
-      context: .
-      dockerfile: frontend/Dockerfile
-      args:
-        NEXT_PUBLIC_SENTRY_DISABLED: ${SENTRY_DISABLED:-true}
-        GIT_SHA: ${GIT_SHA:-}
+    # Built with Sentry off (NEXT_PUBLIC_SENTRY_DISABLED=true is baked in).
+    image: ghcr.io/dlabs/mike-coolify-frontend:${MIKE_IMAGE_TAG:-coolify-v2}
+    pull_policy: always
     environment:
       - API_BASE_URL=http://backend:3001
       - SENTRY_DISABLED=${SENTRY_DISABLED:-true}
