@@ -13,11 +13,15 @@ import {
     startStreamRun,
     stopOutcomeFrame,
 } from "./streamRuns";
+import { SSE_HEARTBEAT_MS } from "./sseHeartbeat";
 
-/** An Express response reduced to what SSE streaming touches. */
+/** An Express response reduced to what SSE streaming touches. The socket
+ *  heartbeat's `: keepalive` lines are kept apart from everything the run
+ *  writes, so a test that advances fake time sees only the run's output. */
 function fakeResponse() {
     const emitter = new EventEmitter();
     const chunks: string[] = [];
+    const comments: string[] = [];
     const res = {
         headers: {} as Record<string, string>,
         writableEnded: false,
@@ -26,7 +30,7 @@ function fakeResponse() {
         },
         flushHeaders: vi.fn(),
         write(chunk: string) {
-            chunks.push(chunk);
+            (chunk === ": keepalive\n\n" ? comments : chunks).push(chunk);
             return true;
         },
         end() {
@@ -37,6 +41,7 @@ function fakeResponse() {
             emitter.emit("close");
         },
         chunks,
+        comments,
     };
     return res;
 }
@@ -300,6 +305,33 @@ describe("stream runs", () => {
         run.finish();
         expect(broken.end).not.toHaveBeenCalled();
         expect(healthy.writableEnded).toBe(true);
+    });
+
+    it("keeps an attached reader warm with heartbeats until the run ends", () => {
+        vi.useFakeTimers();
+        const run = start();
+        const reader = fakeResponse();
+        attachStreamRunSse(reader as unknown as Response, run);
+
+        vi.advanceTimersByTime(SSE_HEARTBEAT_MS * 2);
+        expect(reader.comments).toEqual([": keepalive\n\n", ": keepalive\n\n"]);
+        expect(reader.chunks).toEqual([]);
+        // Heartbeats go to the socket only: they must not count as run output.
+        expect(run.signal.aborted).toBe(false);
+
+        run.finish();
+        vi.advanceTimersByTime(SSE_HEARTBEAT_MS * 2);
+        expect(reader.comments).toHaveLength(2);
+    });
+
+    it("stops heartbeats when the reader disconnects", () => {
+        vi.useFakeTimers();
+        const run = start();
+        const reader = fakeResponse();
+        attachStreamRunSse(reader as unknown as Response, run);
+        reader.close();
+        vi.advanceTimersByTime(SSE_HEARTBEAT_MS * 2);
+        expect(reader.comments).toEqual([]);
     });
 
     it("stops writing to a response that has already ended", () => {
